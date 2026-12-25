@@ -1,0 +1,17 @@
+[package]
+name = "hacash-leveldb"
+version.workspace = true
+edition.workspace = true
+
+[features]
+# This workspace member only compiles the native adapter when requested.
+native = ["dep:engine", "dep:leveldb-sys", "dep:libc", "dep:sys", "dep:windows-sys"]
+
+[dependencies]
+engine = { path = "../../engine", optional = true }
+sys = { path = "../../../protocol/sys", optional = true }
+leveldb-sys = { package = "cruzbit-leveldb-sys", version = "=1.0.1", optional = true }
+libc = { version = "0.2", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Globalization", "Win32_Storage_FileSystem"], optional = true }

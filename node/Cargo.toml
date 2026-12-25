@@ -1,0 +1,23 @@
+[package]
+name = "node"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+sys = { path = "../../protocol/sys" }
+field = { path = "../../protocol/field" }
+base = { path = "../../protocol/base" }
+chain = { path = "../chain" }
+txpool = { path = "../txpool" }
+
+[features]
+default = []
+# Live Chain, networking, transaction pool, and block production.
+execute = ["chain/execute"]
+
+[dev-dependencies]
+engine = { path = "../engine" }
+action-derive = { path = "../../protocol/action-derive" }
+protocol = { path = "../../protocol/protocol" }
+vmwire = { path = "../../protocol/vmwire" }
+

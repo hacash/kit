@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{chain}} · Node console</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f3f6f8;color:#172d40;font:15px system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main,header>div{width:min(1120px,92%);margin:auto}
+header{background:#112b3d;color:white;border-bottom:4px solid #19bda4}
+header>div,h2{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+h1{font-size:22px;letter-spacing:-.5px;margin:0}
+h1 span{font-weight:400;color:#bdd0dc}
+header>div{padding:24px 0}
+button{background:#204358;border:1px solid #547183;border-radius:7px;padding:8px 14px;color:white;cursor:pointer}
+button:hover{background:#31576d}
+main{display:grid;gap:16px;margin:24px auto 48px}
+section{background:white;border:1px solid #dce5ea;border-radius:12px;min-width:0;padding:18px 22px}
+h2{font-size:16px;margin:0 0 16px}
+a{font:13px monospace;color:#00786e;text-decoration:none}
+a:hover{text-decoration:underline}
+dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:16px;margin:0}
+dt,th,p{color:#536b7d;font-size:13px}
+dt{text-transform:capitalize}
+dd{font-size:20px;font-weight:600;margin:4px 0 0;overflow-wrap:anywhere}
+section:first-child dd:first-letter{ text-transform:uppercase }
+section:first-child dd{color:#00786e}
+section>div{overflow:auto}
+table{width:100%;border-collapse:collapse;white-space:nowrap;text-align:left}
+th,td{padding:9px 20px 9px 0;border-top:1px solid #e5ebef}
+th{font-weight:500;border:0;background:#f5f8fa}
+th:first-child,td:first-child{padding-left:10px}
+p{margin:0}
+.error{color:#b53831}
+</style>
+<header><div><h1>{{chain}} <span>/ Node console</span></h1><button type="button">Refresh</button></div></header>
+<main></main>
+<script>
+'use strict'
+function text(tag, value) {
+  const el = document.createElement(tag)
+  el.textContent = value
+  return el
+}
+function metrics(pairs) {
+  const list = document.createElement('dl')
+  for (const [label, value] of pairs) {
+    const item = document.createElement('div')
+    item.append(text('dt', label), text('dd', value))
+    list.append(item)
+  }
+  return list
+}
+function table(headers, rows) {
+  const grid = document.createElement('table')
+  const head = grid.createTHead().insertRow()
+  for (const label of headers) head.append(text('th', label))
+  const body = grid.createTBody()
+  for (const values of rows) {
+    const row = body.insertRow()
+    for (const value of values) row.append(text('td', value))
+  }
+  return grid
+}
+const panels = []
+function panel(title, path, render) {
+  const section = document.createElement('section')
+  const heading = text('h2', title)
+  const link = text('a', path)
+  link.href = path
+  heading.append(link)
+  const content = text('div', 'Loading…')
+  section.append(heading, content)
+  document.querySelector('main').append(section)
+  panels.push(async () => {
+    try {
+      const response = await fetch(path, {cache:'no-store'})
+      const data = await response.json()
+      if (data.ret !== 0) throw Error(data.err || 'Unavailable')
+      content.replaceChildren(render(data))
+    } catch (error) {
+      const note = text('p', error.message)
+      note.className = 'error'
+      content.replaceChildren(note)
+    }
+  })
+}
+function duration(s) {
+  if (s < 60) return s + 's'
+  if (s < 3600) return Math.floor(s/60) + 'm ' + s%60 + 's'
+  return Math.floor(s/3600) + 'h ' + Math.floor(s/60)%60 + 'm'
+}
+panel('Node status', '/status', s => metrics([
+  ['Height', s.height], ['Stable height', s.stable_height], ['Sync', s.sync.replaceAll('_',' ')],
+  ['Peers', s.peers], ['Uptime', duration(s.uptime)], ['Chain ID', s.chain_id]
+]))
+panel('Latest block', '/block', b => metrics([
+  ['Height', b.height], ['Time (UTC)', new Date(b.timestamp*1000).toISOString().slice(0,19).replace('T',' ')],
+  ['Transactions', b.tx_count], ['Bytes', b.size]
+]))
+panel('Connections', '/peers', p => p.count ? table(
+  ['ID','Name','Public address','Direction','Group','Connected','Idle'],
+  p.list.map(c => [c.id,c.name || '—',c.address || '—',c.direction,c.group,duration(c.connected_seconds),duration(c.idle_seconds)])
+) : text('p','No connected peers.'))
+panel('Transaction pool', '/txpool', p => table(
+  ['Group','Transactions','Capacity','Byte limit'],
+  p.groups.map(g => [g.id,g.count,g.capacity || 'Unlimited',g.max_bytes || 'Unlimited'])
+))
+/* host panels */
+const button = document.querySelector('button')
+async function refresh() {
+  button.disabled = true
+  button.textContent = 'Refreshing…'
+  await Promise.all(panels.map(load => load()))
+  button.textContent = 'Refresh'
+  button.disabled = false
+}
+button.onclick = refresh
+refresh()
+</script>
+</html>

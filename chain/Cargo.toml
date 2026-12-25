@@ -1,0 +1,21 @@
+[package]
+name = "chain"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = []
+# Execution-backed block validation and live Chain.
+execute = ["dep:engine", "engine/execute"]
+
+[dependencies]
+engine = { path = "../engine", optional = true }
+sys = { path = "../../protocol/sys" }
+field = { path = "../../protocol/field" }
+base = { path = "../../protocol/base" }
+
+[dev-dependencies]
+db = { path = "../db", features = ["redb"] }
+action-derive = { path = "../../protocol/action-derive" }
+protocol = { path = "../../protocol/protocol" }
+vmwire = { path = "../../protocol/vmwire" }

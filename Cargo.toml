@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = [
+    "api",
+    "app",
+    "chain",
+    "db",
+    "db/leveldb",
+    "engine",
+    "node",
+    "net",
+    "server",
+    "txpool",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"

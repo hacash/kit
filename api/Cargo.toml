@@ -1,0 +1,22 @@
+[package]
+name = "api"
+version.workspace = true
+edition.workspace = true
+
+[features]
+hvm = ["dep:hvm", "dep:vmwire"]
+
+[dependencies]
+sys = { path = "../../protocol/sys" }
+field = { path = "../../protocol/field" }
+base = { path = "../../protocol/base" }
+chain = { path = "../chain", features = ["execute"] }
+engine = { path = "../engine" }
+node = { path = "../node", features = ["execute"] }
+server = { path = "../server" }
+txpool = { path = "../txpool" }
+serde_json = "1"
+base64 = "0.22"
+getrandom = "0.2"
+vmwire = { path = "../../protocol/vmwire", optional = true }
+hvm = { path = "../../hvm", optional = true, features = ["execute"] }

@@ -1,0 +1,9 @@
+[package]
+name = "txpool"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+base = { path = "../../protocol/base" }
+field = { path = "../../protocol/field" }
+sys = { path = "../../protocol/sys" }

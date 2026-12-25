@@ -1,0 +1,18 @@
+[package]
+name = "db"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = []
+leveldb = ["dep:fs2", "dep:hacash-leveldb", "dep:tempfile"]
+redb = ["dep:fs2", "dep:redb", "dep:tempfile"]
+
+[dependencies]
+sys = { path = "../../protocol/sys" }
+engine = { path = "../engine" }
+field = { path = "../../protocol/field" }
+fs2 = { version = "0.4.3", optional = true }
+hacash-leveldb = { path = "leveldb", features = ["native"], optional = true }
+redb = { version = "3.1", optional = true }
+tempfile = { version = "3.22", optional = true }

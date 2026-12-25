@@ -1,0 +1,12 @@
+[package]
+name = "server"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+sys = { path = "../../protocol/sys" }
+
+app = { path = "../app" }
+axum = { version = "0.8", default-features = false, features = ["http1","tokio","query","json"] }
+tokio = { version = "1", features = ["net","sync","time"] }
+serde_json = { version = "1" }

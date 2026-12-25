@@ -1,0 +1,22 @@
+[package]
+name = "engine"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = []
+# Execution paths (execute_block / context / bridge / overlay). Forwarded to
+# protocol so base's dispatcher is on. The state version model, Storage and
+# the Mem/File backends are codec-only (no execute feature needed).
+execute = ["dep:protocol", "protocol/execute"]
+
+[dependencies]
+sys = { path = "../../protocol/sys" }
+field = { path = "../../protocol/field" }
+vmwire = { path = "../../protocol/vmwire" }
+base = { path = "../../protocol/base" }
+protocol = { path = "../../protocol/protocol", optional = true }
+
+[dev-dependencies]
+db = { path = "../db", features = ["redb"] }
+base = { path = "../../protocol/base", features = ["test-context"] }
