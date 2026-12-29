@@ -1,8 +1,8 @@
 # Hacash node toolkit
 
-The host passes a [runtime](runtime/README.md) to `App::new`. The [transport](transport/README.md) owns framing, connection slots and backpressure. [hacash-net](net/src/lib.rs) uses the supplied network driver for listening, dialing and handshakes. Select the executor, timers and TCP implementation once for each app. The default mainnet binary and the [independent example](../adapters/runtime-async/src/lib.rs) make this choice outside the toolkit.
+The host passes a [runtime](runtime/README.md) to `App::new`. The [transport](transport/README.md) owns framing, connection slots and backpressure. [hacash-net](net/src/lib.rs) uses the supplied network driver for listening, dialing and handshakes. Select the executor, timers and TCP implementation once for each app. The default mainnet binary and the [independent example](adapters/runtime-async/src/lib.rs) make this choice outside the toolkit.
 
-To check these boundaries run `bash ../tools/verify-runtime.sh`. It copies just the library sources into an isolated directory, checks their dependency trees, then adds the alternate runtime and external tests.
+To check these boundaries run `bash ../fullnodetest/scripts/verify-runtime.sh`. It copies just the library sources into an isolated directory, checks their dependency trees, then adds the external tests with the alternate runtime.
 
 [api-service](api-service/src/lib.rs) shares chain queries, history, transaction input and event helpers between node and HVM routes. Import `ChainQuery` for chain-specific methods on `Query`. The [node-api](api/src/lib.rs) package owns node routes.
 
@@ -11,7 +11,7 @@ Start with `node_api::routes()` to install the [node response policy](api/src/re
 for transaction errors, v2 HTTP statuses, recovery hints and `x-next-height`.
 The policy also applies to extension routes registered on that router.
 
-Start with [Node::open_with_pool](node/src/node/mod.rs) to see how a local chain, transaction pool and head notifications fit together. Compare the generic interfaces with the [mainnet bindings](../fullnodenext/mainnet/src/lib.rs). Import `node::Node`, `chain::Chain` and `engine::Engine` from their respective crates. Enable `execute` for live execution.
+Start with [Node::open_with_pool](node/src/node/mod.rs) to see how a local chain, transaction pool and head notifications fit together. Compare the generic interfaces with the [mainnet bindings](../fullnode/mainnet/src/lib.rs). Import `node::Node`, `chain::Chain` and `engine::Engine` from their respective crates. Enable `execute` for live execution.
 
 | Layer | Interfaces | Implementation |
 | --- | --- | --- |
@@ -26,7 +26,7 @@ Generic chains can use `engine/execute` without enabling `protocol/mainnet`. Fro
 1. [HTTP operations](api/src/operations/routes.rs) read [TxInput](api-service/src/input.rs) and decode it through [ChainCodec](chain/src/chain/codec.rs). [TxPrecheck](chain/src/chain/config.rs) tracks transaction identity separately from the fee-inclusive relay identity.
 2. [NodeTransactions::submit_transaction](node/src/transactions/submit.rs) applies [PoolPolicy](node/src/transactions/policy.rs). The [chain reader](chain/src/chain/reader/trial.rs) pins the parent and [Trial](engine/src/engine/trial.rs) accumulates successful transactions in temporary state. That state is discarded when the trial ends.
 3. [TxPool](txpool/src/lib.rs) defines storage. [MemTxPool](txpool/src/memory.rs) orders, limits and replaces entries. [Relay](node/src/network/relay.rs) makes a separate forwarding decision.
-4. [Packing](node/src/transactions/packing.rs) selects candidates. [Maintenance](node/src/transactions/maintenance.rs) revisits the pool after head changes. The [trial tests](../fullnodenext/mainnet/tests/trial/execution.rs) cover rollback and draft invalidation.
+4. [Packing](node/src/transactions/packing.rs) selects candidates. [Maintenance](node/src/transactions/maintenance.rs) revisits the pool after head changes. The [trial tests](../fullnode/mainnet/tests/trial/execution.rs) cover rollback and draft invalidation.
 
 ## From block submission to confirmation
 

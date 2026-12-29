@@ -1,4 +1,6 @@
 [workspace]
+# Host implementations have their own locks and do not enter the toolkit graph.
+exclude = ["adapters/http1", "adapters/runtime-async"]
 resolver = "2"
 members = [
     "api",

@@ -1,0 +1,16 @@
+[package]
+name = "http1"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+runtime = { path = "../../runtime" }
+bytes = "1"
+futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
+http = "1"
+ureq-proto = { version = "0.7.2", default-features = false, features = ["server"] }
+
+[dev-dependencies]
+runtime-async = { path = "../runtime-async" }
+
+[workspace]
