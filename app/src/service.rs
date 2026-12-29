@@ -1,7 +1,7 @@
 use std::future::Future;
 
+use runtime::{JoinHandle, Runtime};
 use sys::{errf, Error, Rerr};
-use tokio::{runtime::Runtime, task::JoinHandle};
 
 use crate::shutdown::ShutdownHandle;
 

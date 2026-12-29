@@ -3,8 +3,8 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use field::Hash;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
+use futures::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use runtime::Runtime;
 
 use crate::peers::{is_public, PeerBook};
 
@@ -85,6 +85,7 @@ async fn magic(stream: &mut (impl AsyncRead + AsyncWrite + Unpin), dial: bool) -
 }
 
 pub(crate) async fn exchange(
+    runtime: &Runtime,
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
     outbound: bool,
     local: &LocalVersion,
@@ -94,41 +95,42 @@ pub(crate) async fn exchange(
     if !outbound && !accept {
         return Err(invalid("inbound session disabled"));
     }
-    tokio::time::timeout(TIMEOUT, async {
-        magic(stream, outbound).await?;
-        if outbound {
-            p2p::write_frame(stream, VERSION, &local.encode()).await?;
-        }
-        let frame = p2p::read_frame(stream, MAX_VERSION_BYTES).await?;
-        if !outbound && frame.body.is_empty() {
-            match frame.kind {
-                CHECK_PUBLIC => {
-                    p2p::write_frame(stream, CHECK_PUBLIC, &local.key).await?;
-                    return Ok(None);
-                }
-                GETADDR => {
-                    p2p::write_frame(stream, ADDR, &peers.addresses()).await?;
-                    return Ok(None);
-                }
-                _ => {}
+    runtime
+        .timeout(TIMEOUT, async {
+            magic(stream, outbound).await?;
+            if outbound {
+                transport::write_frame(stream, VERSION, &local.encode()).await?;
             }
-        }
-        if frame.kind != VERSION {
-            return Err(invalid("unexpected VERSION or inbound session disabled"));
-        }
-        let remote = parse_version(&frame.body, local)?;
-        if !outbound {
-            p2p::write_frame(stream, VERSION, &local.encode()).await?;
-        }
-        p2p::write_frame(stream, VERACK, &[]).await?;
-        let ack = p2p::read_frame(stream, 0).await?;
-        if ack.kind != VERACK {
-            return Err(invalid("expected VERACK"));
-        }
-        Ok(Some(remote))
-    })
-    .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "P2P handshake timeout"))?
+            let frame = transport::read_frame(stream, MAX_VERSION_BYTES).await?;
+            if !outbound && frame.body.is_empty() {
+                match frame.kind {
+                    CHECK_PUBLIC => {
+                        transport::write_frame(stream, CHECK_PUBLIC, &local.key).await?;
+                        return Ok(None);
+                    }
+                    GETADDR => {
+                        transport::write_frame(stream, ADDR, &peers.addresses()).await?;
+                        return Ok(None);
+                    }
+                    _ => {}
+                }
+            }
+            if frame.kind != VERSION {
+                return Err(invalid("unexpected VERSION or inbound session disabled"));
+            }
+            let remote = parse_version(&frame.body, local)?;
+            if !outbound {
+                transport::write_frame(stream, VERSION, &local.encode()).await?;
+            }
+            transport::write_frame(stream, VERACK, &[]).await?;
+            let ack = transport::read_frame(stream, 0).await?;
+            if ack.kind != VERACK {
+                return Err(invalid("expected VERACK"));
+            }
+            Ok(Some(remote))
+        })
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "P2P handshake timeout"))?
 }
 
 fn parse_version(body: &[u8], local: &LocalVersion) -> io::Result<PeerVersion> {
@@ -170,19 +172,20 @@ fn parse_version(body: &[u8], local: &LocalVersion) -> io::Result<PeerVersion> {
     })
 }
 
-pub(crate) async fn probe(addr: SocketAddr, key: [u8; 16]) -> bool {
+pub(crate) async fn probe(runtime: &Runtime, addr: SocketAddr, key: [u8; 16]) -> bool {
     if !is_public(addr) {
         return false;
     }
-    tokio::time::timeout(Duration::from_secs(3), async {
-        let mut stream = TcpStream::connect(addr).await?;
-        magic(&mut stream, true).await?;
-        p2p::write_frame(&mut stream, CHECK_PUBLIC, &[]).await?;
-        let response = p2p::read_frame(&mut stream, 16).await?;
-        Ok::<_, io::Error>(response.kind == CHECK_PUBLIC && response.body == key)
-    })
-    .await
-    .is_ok_and(|result| result.unwrap_or(false))
+    runtime
+        .timeout(Duration::from_secs(3), async {
+            let mut stream = runtime.connect(addr).await?;
+            magic(&mut stream, true).await?;
+            transport::write_frame(&mut stream, CHECK_PUBLIC, &[]).await?;
+            let response = transport::read_frame(&mut stream, 16).await?;
+            Ok::<_, io::Error>(response.kind == CHECK_PUBLIC && response.body == key)
+        })
+        .await
+        .is_ok_and(|result| result.unwrap_or(false))
 }
 
 fn invalid(message: &str) -> io::Error {

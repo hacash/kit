@@ -6,21 +6,31 @@ use crate::sessions::run_sessions;
 use crate::workers::Shared;
 use crate::{failure, message_codec, workers, WireExtension};
 use chain::ChainConfig;
+use futures::FutureExt;
 use node::{LocalChain, NodeConfig};
-use p2p::Transport;
+use runtime::{Runtime, TcpListener};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use sys::{errc, Ret};
-use tokio::net::TcpListener;
-use tokio::sync::watch;
+use transport::Transport;
 
 impl<C, N, X: WireExtension> Prepared<C, N, X>
 where
     C: ChainConfig + 'static,
     N: NodeConfig<Chain = LocalChain<C, X>> + 'static,
 {
-    pub async fn start(self) -> Ret<Service<C, X>> {
+    /// Start using the caller's network and execution drivers.
+    ///
+    /// ```compile_fail,E0061
+    /// fn missing_runtime<C, N>(node: hacash_net::Prepared<C, N>)
+    /// where C: chain::ChainConfig + 'static,
+    ///       N: node::NodeConfig<Chain = node::LocalChain<C>> + 'static
+    /// {
+    ///     node.start();
+    /// }
+    /// ```
+    pub async fn start(self, runtime: Runtime) -> Ret<Service<C, X>> {
         let Self {
             config,
             protocol,
@@ -32,7 +42,7 @@ where
             policy,
             on_error,
         } = self;
-        let listener = bind_listener(&config).await?;
+        let listener = bind_listener(&runtime, &config).await?;
         let local = listener
             .as_ref()
             .map(TcpListener::local_addr)
@@ -41,7 +51,7 @@ where
         version.listen_port = local.map_or(0, |addr| addr.port());
         let window = config.effective_sync_window();
         let (transport, inbound) = Transport::with_control_frames(
-            tokio::runtime::Handle::current(),
+            runtime.clone(),
             transport_config.clone(),
             message_codec::CONTROL_KINDS,
             message_codec::MAX_STATUS_LEN,
@@ -70,22 +80,23 @@ where
             Err((error, codecs)) => {
                 worker.begin_shutdown();
                 let _ = transport.shutdown().await;
-                let _ = codecs.join().await;
-                let _ = tokio::task::spawn_blocking(move || worker.shutdown()).await;
+                let _ = codecs.join(&runtime).await;
+                let _ = runtime.spawn_blocking(move || worker.shutdown()).await;
                 return Err(failure("P2P codec workers", error));
             }
         };
-        let mut delivery = tokio::spawn(workers::deliver(inbound, handler, shared.clone(), queue));
-        let (stop, stop_rx) = watch::channel(false);
+        let mut delivery = runtime.spawn(workers::deliver(inbound, handler, shared.clone(), queue));
+        let (stop, stop_rx) = async_channel::bounded(1);
         sys::notice!(
             "[P2P] started: listener={local:?}, outbound={outbound}, sync_window={window}, sync_max_blocks={}, sync_max_bytes={}",
             config.sync_max_blocks, config.sync_max_bytes
         );
         let supervisor_stop = stop.clone();
         let service_shared = shared.clone();
-        let join = tokio::spawn(async move {
+        let join = runtime.clone().spawn(async move {
             let transport = Arc::new(transport);
-            let mut sessions = tokio::spawn(run_sessions(
+            let mut sessions = runtime.spawn(run_sessions(
+                runtime.clone(),
                 config,
                 listener,
                 transport.clone(),
@@ -93,24 +104,25 @@ where
                 version,
                 heads,
                 stop_rx,
-            ));
-            let mut worker_check = tokio::time::interval(Duration::from_secs(1));
+            )).fuse();
+            let mut worker_check = runtime.sleep(Duration::from_secs(1)).fuse();
             let mut delivery_finished = false;
             let result = loop {
-                tokio::select! {
+                futures::select! {
                     result = &mut sessions => break result.map_err(|e| failure("P2P sessions", e)).and_then(|r|r),
-                    result = &mut delivery => {
+                    result = (&mut delivery).fuse() => {
                         delivery_finished = true;
-                        supervisor_stop.send_replace(true);
+                        supervisor_stop.close();
                         let _ = sessions.await;
                         break Err(match result {
                             Ok(()) => errc("p2p_service", "P2P delivery stopped unexpectedly"),
                             Err(error) => failure("P2P delivery", error),
                         });
                     }
-                    _ = worker_check.tick() => {
+                    _ = worker_check => {
+                        worker_check = runtime.sleep(Duration::from_secs(1)).fuse();
                         if codecs.worker_exited() {
-                            supervisor_stop.send_replace(true);
+                            supervisor_stop.close();
                             let _ = sessions.await;
                             break Err(errc("p2p_service", "P2P codec worker stopped unexpectedly"));
                         }
@@ -122,13 +134,15 @@ where
             }
             shared.peers.stop_saving();
             worker.begin_shutdown();
-            let transport_result = match wait_transport(transport).await {
+            let transport_result = match wait_transport(&runtime, transport).await {
                 Ok(transport) => transport
                     .shutdown()
                     .await
                     .map_err(|e| failure("P2P transport shutdown", e)),
                 Err(error) => {
-                    delivery.abort();
+                    if !delivery_finished {
+                        delivery.abort();
+                    }
                     Err(error)
                 }
             };
@@ -140,10 +154,10 @@ where
                     .map_err(|e| failure("P2P delivery shutdown", e))
             };
             let codec_result = codecs
-                .join()
+                .join(&runtime)
                 .await
                 .map_err(|e| failure("P2P codec shutdown", e));
-            let worker_result = tokio::task::spawn_blocking(move || worker.shutdown())
+            let worker_result = runtime.spawn_blocking(move || worker.shutdown())
                 .await
                 .map_err(|e| failure("P2P node shutdown", e))?;
             sys::notice!("[P2P] stopped");
@@ -166,27 +180,29 @@ where
     }
 }
 
-async fn wait_transport(mut transport: Arc<Transport>) -> Ret<Transport> {
+async fn wait_transport(runtime: &Runtime, mut transport: Arc<Transport>) -> Ret<Transport> {
     // Normal teardown already joined every session-registration job. A
     // panicked manager may have aborted jobs that still need to be dropped.
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            match Arc::try_unwrap(transport) {
-                Ok(transport) => return transport,
-                Err(shared) => transport = shared,
+    runtime
+        .timeout(Duration::from_secs(5), async {
+            loop {
+                match Arc::try_unwrap(transport) {
+                    Ok(transport) => return transport,
+                    Err(shared) => transport = shared,
+                }
+                runtime.yield_now().await;
             }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .map_err(|_| errc("p2p_shutdown", "transport sessions still alive"))
+        })
+        .await
+        .map_err(|_| errc("p2p_shutdown", "transport sessions still alive"))
 }
 
-async fn bind_listener(config: &crate::Config) -> Ret<Option<TcpListener>> {
+async fn bind_listener(runtime: &Runtime, config: &crate::Config) -> Ret<Option<TcpListener>> {
     if !config.accept_nodes || config.listen_port == 0 {
         return Ok(None);
     }
-    TcpListener::bind(SocketAddr::new(config.listen_ip, config.listen_port))
+    runtime
+        .bind(SocketAddr::new(config.listen_ip, config.listen_port))
         .await
         .map(Some)
         .map_err(|e| failure("bind P2P listener", e))

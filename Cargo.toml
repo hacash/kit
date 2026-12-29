@@ -2,6 +2,8 @@
 resolver = "2"
 members = [
     "api",
+    "runtime",
+    "transport",
     "app",
     "chain",
     "db",

@@ -4,7 +4,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Condvar, Mutex};
 
 use chain::ChainConfig;
-use p2p::ConnectionId;
+use transport::ConnectionId;
 
 use super::decode::Decode;
 use crate::WireExtension;

@@ -50,8 +50,8 @@ use node::network::{ExtensionId, NoExtension};
 use sys::{errc, Ret};
 mod session;
 
-use p2p::MAX_FRAME_BYTES;
 pub use session::{SessionCodec, WireProtocol};
+use transport::MAX_FRAME_BYTES;
 /// Extension kinds are negotiated per session. Kind numbers (101..=254)
 /// and their payload encoding are part of the chain's network protocol.
 pub trait WireExtension: node::network::ExtensionObject + Sized {

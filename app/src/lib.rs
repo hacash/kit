@@ -1,11 +1,9 @@
-//! Own the process runtime and coordinate shutdown.
-//! Use [`App::new`] to install signal handlers or [`App::from_runtime`] for an
-//! embedded node. [`App::start_service`] supervises a service after preparation.
+//! Coordinate shutdown and supervise services on a host-provided runtime.
 
 mod app;
 pub mod cli;
 pub mod config;
-pub mod runtime;
+pub use runtime;
 mod service;
 pub mod shutdown;
 pub use app::App;

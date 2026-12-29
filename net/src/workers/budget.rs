@@ -1,7 +1,6 @@
 //! Reserve frame and byte permits together and return both when a queued job drops.
 use node::network::Priority;
-use std::sync::Arc;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use runtime::{Permit, Semaphore};
 
 pub(super) struct Budget {
     all: Limits,
@@ -9,8 +8,8 @@ pub(super) struct Budget {
 }
 
 struct Limits {
-    frames: Arc<Semaphore>,
-    bytes: Arc<Semaphore>,
+    frames: Semaphore,
+    bytes: Semaphore,
 }
 
 pub(super) struct Credit {
@@ -19,26 +18,22 @@ pub(super) struct Credit {
 }
 
 struct Permits {
-    _frame: OwnedSemaphorePermit,
-    _bytes: OwnedSemaphorePermit,
+    _frame: Permit,
+    _bytes: Permit,
 }
 
 impl Limits {
     fn new(frames: usize, bytes: usize) -> Self {
         Self {
-            frames: Arc::new(Semaphore::new(frames.min(Semaphore::MAX_PERMITS))),
-            bytes: Arc::new(Semaphore::new(bytes.min(Semaphore::MAX_PERMITS))),
+            frames: Semaphore::new(frames.min(Semaphore::MAX_PERMITS)),
+            bytes: Semaphore::new(bytes.min(Semaphore::MAX_PERMITS)),
         }
     }
 
     fn reserve(&self, bytes: usize) -> Option<Permits> {
         Some(Permits {
-            _frame: self.frames.clone().try_acquire_owned().ok()?,
-            _bytes: self
-                .bytes
-                .clone()
-                .try_acquire_many_owned(u32::try_from(bytes).ok()?)
-                .ok()?,
+            _frame: self.frames.try_acquire(1)?,
+            _bytes: self.bytes.try_acquire(bytes)?,
         })
     }
 }

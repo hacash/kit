@@ -9,10 +9,9 @@ use node::network::{
     PreparedNetwork, SendError, SourceId, TxRelay,
 };
 use node::{LocalChain, NodeConfig};
-use p2p::TransportConfig;
+use runtime::JoinHandle;
 use sys::{Error, Rerr};
-use tokio::sync::watch;
-use tokio::task::JoinHandle;
+use transport::TransportConfig;
 
 use crate::handshake::LocalVersion;
 use crate::peers::PeerBook;
@@ -25,7 +24,7 @@ mod start;
 pub struct Service<C: ChainConfig + 'static, X: WireExtension = NoExtension> {
     local: Option<SocketAddr>,
     outbound: bool,
-    stop: watch::Sender<bool>,
+    stop: async_channel::Sender<()>,
     ingress: NetworkIngress<LocalChain<C, X>>,
     shared: Arc<Shared<C, X>>,
     join: Option<JoinHandle<Rerr>>,
@@ -64,7 +63,7 @@ impl<C: ChainConfig + 'static, X: WireExtension> Service<C, X> {
 
     pub fn stop(&self) {
         self.ingress.stop_admission();
-        self.stop.send_replace(true);
+        self.stop.close();
     }
 
     pub async fn shutdown(mut self) -> Rerr {

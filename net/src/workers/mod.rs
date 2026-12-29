@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex};
 use chain::ChainConfig;
 use node::network::{DedupKey, NodeHandler, SourceId};
 use node::LocalChain;
-use p2p::{ConnectionId, Inbound, InboundEvent, TransportConfig, TransportSender};
 use queue::SendQueue;
+use transport::{ConnectionId, Inbound, InboundEvent, TransportConfig, TransportSender};
 
 use crate::handshake::PeerVersion;
 use crate::message_codec::{SessionCodec, WireProtocol};
@@ -211,7 +211,7 @@ pub(crate) async fn deliver<C: ChainConfig + 'static, X: WireExtension>(
                 }
             }
         }
-        tokio::task::consume_budget().await;
+        runtime::yield_now().await;
     }
     queue.stop();
     for (id, binding) in shared.bindings.lock().expect("P2P bindings").drain() {

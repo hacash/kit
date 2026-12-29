@@ -8,9 +8,9 @@ use crate::WireExtension;
 use chain::ChainConfig;
 use node::network::NodeHandler;
 use node::LocalChain;
+use runtime::{JoinError, Runtime};
 use std::sync::Arc;
 use std::{io, thread};
-use tokio::task::JoinError;
 
 pub(crate) struct StopWorkers<C: ChainConfig + 'static, X: WireExtension> {
     shared: Arc<Shared<C, X>>,
@@ -23,17 +23,18 @@ impl<C: ChainConfig + 'static, X: WireExtension> StopWorkers<C, X> {
         self.workers.iter().any(thread::JoinHandle::is_finished)
     }
 
-    pub(crate) async fn join(mut self) -> Result<(), JoinError> {
+    pub(crate) async fn join(mut self, runtime: &Runtime) -> Result<(), JoinError> {
         self.stop();
         let workers = std::mem::take(&mut self.workers);
-        tokio::task::spawn_blocking(move || {
-            let mut panicked = false;
-            for worker in workers {
-                panicked |= worker.join().is_err();
-            }
-            assert!(!panicked, "P2P codec worker panicked");
-        })
-        .await
+        runtime
+            .spawn_blocking(move || {
+                let mut panicked = false;
+                for worker in workers {
+                    panicked |= worker.join().is_err();
+                }
+                assert!(!panicked, "P2P codec worker panicked");
+            })
+            .await
     }
 
     fn stop(&self) {

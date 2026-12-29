@@ -1,0 +1,9 @@
+[package]
+name = "runtime"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
+event-listener = "5"
+async-lock = "3"

@@ -1,5 +1,9 @@
 # Hacash node toolkit
 
+The host passes a [runtime](runtime/README.md) to `App::new`. The [transport](transport/README.md) owns framing, connection slots and backpressure. [hacash-net](net/src/lib.rs) uses the supplied network driver for listening, dialing and handshakes. Select the executor, timers and TCP implementation once for each app. The default mainnet binary and the [independent example](../adapters/runtime-async/src/lib.rs) make this choice outside the toolkit.
+
+To check these boundaries run `bash ../tools/verify-runtime.sh`. It copies just the library sources into an isolated directory, checks their dependency trees, then adds the alternate runtime and external tests.
+
 [api-service](api-service/src/lib.rs) shares chain queries, history, transaction input and event helpers between node and HVM routes. Import `ChainQuery` for chain-specific methods on `Query`. The [node-api](api/src/lib.rs) package owns node routes.
 
 [Page](api-service/src/page.rs) supplies the chain height to the generic page budget.

@@ -6,8 +6,8 @@ use std::sync::Arc;
 use chain::ChainConfig;
 use node::network::{NetworkOptions, NetworkPolicy};
 use node::{LocalChain, Node, NodeConfig};
-use p2p::TransportConfig;
 use sys::{Error, Ret};
+use transport::TransportConfig;
 
 use super::Prepared;
 use crate::handshake::LocalVersion;
@@ -66,7 +66,7 @@ impl NetworkPlan {
         let peers = Arc::new(PeerBook::new(key, &config, stable_file, seeds));
         let max_connections = (config.backbone_peers + config.offshoot_peers).max(1) + 1;
         let window = config.effective_sync_window();
-        let frame_bytes = p2p::MAX_FRAME_BYTES + p2p::FRAME_HEADER_SIZE;
+        let frame_bytes = transport::MAX_FRAME_BYTES + transport::FRAME_HEADER_SIZE;
         let total_payload = window * config.sync_max_bytes as usize;
         let mut transport_config = TransportConfig {
             max_connections,

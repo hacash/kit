@@ -117,7 +117,7 @@ impl Config {
                 return Err(errc("p2p_config", format!("P2P {key} must be positive")));
             }
         }
-        let max_payload = message_codec::max_block_bytes(p2p::MAX_FRAME_BYTES);
+        let max_payload = message_codec::max_block_bytes(transport::MAX_FRAME_BYTES);
         for (key, n) in [
             ("sync_max_bytes", self.sync_max_bytes),
             ("serve_max_bytes", self.serve_max_bytes),

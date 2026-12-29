@@ -152,6 +152,10 @@ where
     pub fn network(&self) -> Option<&hacash_net::Prepared<C, N>> {
         self.network.as_ref()
     }
+    #[cfg(feature = "http")]
+    pub fn http(&self) -> Ret<Arc<dyn server::http::Server>> {
+        self.app.http()
+    }
     pub fn shutdown_handle(&self) -> ShutdownHandle {
         self.app.handle()
     }
@@ -246,7 +250,11 @@ where
         self.maintenance = host.node.start_maintenance()?;
         check_running(handle)?;
         if let Some(network) = host.network.take() {
-            self.network = Some(host.app.runtime().block_on(network.start())?);
+            self.network = Some(
+                host.app
+                    .runtime()
+                    .block_on(network.start(host.app.runtime().clone()))?,
+            );
         }
         loop {
             check_running(handle)?;

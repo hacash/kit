@@ -1,16 +1,16 @@
 //! Process shutdown coordination over the shared synchronous and async work gate.
 
-use std::future::{poll_fn, Future};
+use futures::future::{select, Either};
+use std::future::Future;
 use std::io;
 use std::sync::{Arc, Mutex};
-use std::task::Poll;
 use std::time::Duration;
 
 use crate::service::spawn_supervised;
 
+use runtime::{JoinHandle, Runtime};
 use sys::shutdown::{HoldGuard, ShutdownHandle as WorkGate};
-use sys::{errc, Error, Rerr, Ret};
-use tokio::{runtime::Runtime, task::JoinHandle};
+use sys::{errc, Error, Rerr};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StopReason {
@@ -122,27 +122,14 @@ impl Shutdown {
         }
     }
 
-    /// Install the process signal listener before the caller reports readiness.
-    pub fn with_signals(runtime: &Runtime) -> Ret<Self> {
-        let mut shutdown = Self::new();
-        let mut signal = Box::pin(process_signal());
-        // Tokio's signal futures install their OS handlers on the first poll.
-        // Poll once here so an early signal or installation failure isn't lost.
-        match runtime.block_on(poll_fn(|cx| Poll::Ready(signal.as_mut().poll(cx)))) {
-            Poll::Ready(result) => {
-                result.map_err(signal_error)?;
-                shutdown.handle.request_stop();
-            }
-            Poll::Pending => shutdown.start_signal_listener(runtime, signal),
-        }
-        Ok(shutdown)
-    }
-
-    fn start_signal_listener(
+    pub(crate) fn start_signal_listener(
         &mut self,
         runtime: &Runtime,
         signal: impl Future<Output = io::Result<()>> + Send + 'static,
-    ) {
+    ) -> Rerr {
+        if self.signal_task.is_some() {
+            return Err(errc("app_signal", "shutdown listener already installed"));
+        }
         let handle = self.handle();
         self.signal_task = Some(spawn_supervised(
             runtime,
@@ -150,16 +137,16 @@ impl Shutdown {
             handle.clone(),
             errc("app_signal", "signal task terminated unexpectedly"),
             async move {
-                tokio::select! {
-                    result = signal => {
-                        result.map_err(signal_error)?;
-                        handle.request_stop();
-                    }
-                    _ = handle.cancelled() => {}
+                if let Either::Left((result, _)) =
+                    select(std::pin::pin!(signal), std::pin::pin!(handle.cancelled())).await
+                {
+                    result.map_err(signal_error)?;
+                    handle.request_stop();
                 }
                 Ok(())
             },
         ));
+        Ok(())
     }
 
     pub fn handle(&self) -> ShutdownHandle {
@@ -199,22 +186,4 @@ impl Drop for Shutdown {
 
 fn signal_error(error: io::Error) -> Error {
     errc("app_signal", format!("shutdown signal: {error}"))
-}
-
-#[cfg(unix)]
-async fn process_signal() -> io::Result<()> {
-    use tokio::signal::unix::{signal, SignalKind};
-
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    let mut terminate = signal(SignalKind::terminate())?;
-    let signal = tokio::select! {
-        signal = interrupt.recv() => signal,
-        signal = terminate.recv() => signal,
-    };
-    signal.ok_or_else(|| io::Error::other("signal stream closed"))
-}
-
-#[cfg(not(unix))]
-async fn process_signal() -> io::Result<()> {
-    tokio::signal::ctrl_c().await
 }

@@ -6,11 +6,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chain::ChainConfig;
-use p2p::Transport;
+use futures::{stream::FuturesUnordered, FutureExt, StreamExt};
+use runtime::{JoinHandle, Runtime, TcpListener, TcpStream};
 use sys::Rerr;
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
-use tokio::task::JoinSet;
+use transport::Transport;
 
 use crate::handshake::LocalVersion;
 use crate::peers::Peer;
@@ -18,40 +17,51 @@ use crate::workers::{Binding, Shared};
 use crate::{failure, handshake, peers, Config, WireExtension};
 
 pub(super) async fn run_sessions<C: ChainConfig + 'static, X: WireExtension>(
+    runtime: Runtime,
     config: Config,
     listener: Option<TcpListener>,
     transport: Arc<Transport>,
     shared: Arc<Shared<C, X>>,
     version: LocalVersion,
     heads: node::HeadChanges,
-    mut stop: watch::Receiver<bool>,
+    stop: async_channel::Receiver<()>,
 ) -> Rerr {
-    let mut jobs = JoinSet::<Option<String>>::new();
+    let mut jobs = Jobs::default();
     let mut dialing = HashSet::new();
     let mut attempted = HashMap::<String, Instant>::new();
-    let mut tick = tokio::time::interval(Duration::from_secs(5));
+    let mut tick = runtime.sleep(Duration::ZERO).fuse();
+    let stopped = stop.recv().fuse();
+    futures::pin_mut!(stopped);
     let mut discovery = Instant::now() - Duration::from_secs(60);
     let max_jobs = (config.backbone_peers + config.offshoot_peers).clamp(4, 64);
     loop {
-        tokio::select! {
-            _ = stop.changed() => break,
-            result = jobs.join_next(), if !jobs.is_empty() => {
+        let full = jobs.0.len() >= max_jobs;
+        let incoming = async {
+            if full {
+                std::future::pending().await
+            } else {
+                accept(&listener).await
+            }
+        }
+        .fuse();
+        futures::pin_mut!(incoming);
+        futures::select! {
+            _ = stopped => break,
+            result = next_job(&mut jobs.0).fuse() => {
                 match result {
                     Some(Ok(Some(address))) => { dialing.remove(&address); }
                     Some(Err(error)) => {
-                        jobs.abort_all();
-                        while jobs.join_next().await.is_some() {}
+                        jobs.stop().await;
                         return Err(failure("P2P session",error));
                     }
                     _ => {}
                 }
             }
-            result = accept(&listener), if jobs.len() < max_jobs => {
+            result = incoming => {
                 let (stream, addr) = match result {
                     Ok(value) => value,
                     Err(error) => {
-                        jobs.abort_all();
-                        while jobs.join_next().await.is_some() {}
+                        jobs.stop().await;
                         return Err(failure("P2P accept", error));
                     }
                 };
@@ -60,12 +70,14 @@ pub(super) async fn run_sessions<C: ChainConfig + 'static, X: WireExtension>(
                 let mut version = version.clone();
                 version.height = heads.latest().map_or(version.height, |head| head.parent.height);
                 let accept = config.accept_nodes;
-                jobs.spawn(async move {
-                    register(stream, addr, false, accept, &version, &transport, &shared).await;
+                let driver = runtime.clone();
+                jobs.0.push(runtime.spawn(async move {
+                    register(&driver, stream, addr, false, accept, &version, &transport, &shared).await;
                     None
-                });
+                }));
             }
-            _ = tick.tick() => {
+            _ = tick => {
+                tick = runtime.sleep(Duration::from_secs(5)).fuse();
                 let find = config.find_nodes && discovery.elapsed() >= Duration::from_secs(60);
                 if find { discovery = Instant::now(); }
                 for (id, idle, backbone) in shared.peers.clocks() {
@@ -78,7 +90,7 @@ pub(super) async fn run_sessions<C: ChainConfig + 'static, X: WireExtension>(
                 attempted.retain(|addr, time| available.contains(addr.as_str()) || time.elapsed() < Duration::from_secs(30));
                 candidates.sort_by_key(|addr| attempted.get(addr).copied());
                 for address in candidates {
-                    if jobs.len() >= max_jobs || dialing.len() >= dial_limit { break; }
+                    if jobs.0.len() >= max_jobs || dialing.len() >= dial_limit { break; }
                     if dialing.contains(&address) || attempted.get(&address).is_some_and(|time| time.elapsed() < Duration::from_secs(30)) { continue; }
                     if attempted.len() >= 8192 && !attempted.contains_key(&address) {
                         let oldest = attempted.iter().min_by_key(|(_, time)| **time).map(|(addr, time)| (addr.clone(), *time));
@@ -92,23 +104,74 @@ pub(super) async fn run_sessions<C: ChainConfig + 'static, X: WireExtension>(
                     let transport = transport.clone();
                     let mut version = version.clone();
                     version.height = heads.latest().map_or(version.height, |head| head.parent.height);
-                    jobs.spawn(async move {
-                        if let Ok(Ok(stream)) = tokio::time::timeout(Duration::from_secs(6), TcpStream::connect(&address)).await {
+                    let driver = runtime.clone();
+                    jobs.0.push(runtime.spawn(async move {
+                        if let Ok(Ok(stream)) = driver.timeout(Duration::from_secs(6), connect(&driver, &address)).await {
                             if let Ok(addr) = stream.peer_addr() {
                                 if !shared.peers.contains(addr) {
-                                    register(stream, addr, true, false, &version, &transport, &shared).await;
+                                    register(&driver, stream, addr, true, false, &version, &transport, &shared).await;
                                 }
                             }
                         }
                         Some(address)
-                    });
+                    }));
                 }
             }
         }
     }
-    jobs.abort_all();
-    while jobs.join_next().await.is_some() {}
+    jobs.stop().await;
     Ok(())
+}
+
+#[derive(Default)]
+struct Jobs(FuturesUnordered<JoinHandle<Option<String>>>);
+
+impl Jobs {
+    async fn stop(&mut self) {
+        for job in &self.0 {
+            job.abort();
+        }
+        while self.0.next().await.is_some() {}
+    }
+}
+
+impl Drop for Jobs {
+    fn drop(&mut self) {
+        for job in &self.0 {
+            job.abort();
+        }
+    }
+}
+
+async fn next_job(
+    jobs: &mut FuturesUnordered<JoinHandle<Option<String>>>,
+) -> Option<Result<Option<String>, runtime::JoinError>> {
+    if jobs.is_empty() {
+        std::future::pending().await
+    } else {
+        jobs.next().await
+    }
+}
+
+async fn connect(runtime: &Runtime, address: &str) -> std::io::Result<TcpStream> {
+    use std::net::ToSocketAddrs;
+    let addresses = if let Ok(addr) = address.parse() {
+        vec![addr]
+    } else {
+        let name = address.to_owned();
+        runtime
+            .spawn_blocking(move || name.to_socket_addrs().map(|iter| iter.collect()))
+            .await
+            .map_err(std::io::Error::other)??
+    };
+    let mut error = std::io::Error::new(std::io::ErrorKind::InvalidInput, "no peer address");
+    for addr in addresses {
+        match runtime.connect(addr).await {
+            Ok(stream) => return Ok(stream),
+            Err(err) => error = err,
+        }
+    }
+    Err(error)
 }
 
 async fn accept(listener: &Option<TcpListener>) -> std::io::Result<(TcpStream, SocketAddr)> {
@@ -119,6 +182,7 @@ async fn accept(listener: &Option<TcpListener>) -> std::io::Result<(TcpStream, S
 }
 
 async fn register<C: ChainConfig + 'static, X: WireExtension>(
+    runtime: &Runtime,
     mut stream: TcpStream,
     addr: SocketAddr,
     outbound: bool,
@@ -127,8 +191,15 @@ async fn register<C: ChainConfig + 'static, X: WireExtension>(
     transport: &Transport,
     shared: &Shared<C, X>,
 ) {
-    let Ok(Some(mode)) =
-        handshake::exchange(&mut stream, outbound, version, &shared.peers, accept).await
+    let Ok(Some(mode)) = handshake::exchange(
+        runtime,
+        &mut stream,
+        outbound,
+        version,
+        &shared.peers,
+        accept,
+    )
+    .await
     else {
         return;
     };
@@ -139,7 +210,7 @@ async fn register<C: ChainConfig + 'static, X: WireExtension>(
     let public = if outbound {
         peers::is_public(addr)
     } else {
-        handshake::probe(peer_addr, mode.key).await
+        handshake::probe(runtime, peer_addr, mode.key).await
     };
     if !public && !outbound {
         peer_addr = addr;

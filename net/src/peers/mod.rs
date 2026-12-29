@@ -7,7 +7,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use p2p::ConnectionId;
+use transport::ConnectionId;
 
 mod admission;
 mod candidates;

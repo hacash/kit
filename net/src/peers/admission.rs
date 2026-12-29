@@ -1,8 +1,8 @@
 //! Choose a peer slot and resolve duplicate connections before registering a session.
 
 use super::{Peer, PeerBook};
-use p2p::ConnectionId;
 use std::time::Instant;
+use transport::ConnectionId;
 
 impl PeerBook {
     pub(super) fn distance(&self, key: &[u8; 16]) -> [u8; 16] {

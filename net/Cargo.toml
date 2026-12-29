@@ -8,5 +8,7 @@ chain = { path = "../chain", features = ["execute"] }
 node = { path = "../node", features = ["execute"] }
 field = { path = "../../protocol/field" }
 sys = { path = "../../protocol/sys" }
-p2p = { path = "../../p2p" }
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+transport = { path = "../transport" }
+runtime = { path = "../runtime" }
+futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
+async-channel = "2"

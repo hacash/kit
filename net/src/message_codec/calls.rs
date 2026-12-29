@@ -3,9 +3,9 @@
 use super::{
     estimate_decode, BlockReply, CallId, CodecError, Query, Request, BLOCKS, HASHES_RESPONSE,
 };
+use futures::channel::oneshot;
 use node::network::SendError;
 use std::sync::{Arc, Mutex, Weak};
-use tokio::sync::oneshot;
 
 pub(crate) struct Calls<T> {
     state: Mutex<State<T>>,

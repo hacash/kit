@@ -1,0 +1,9 @@
+[package]
+name = "transport"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
+runtime = { path = "../runtime" }
+async-channel = "2"

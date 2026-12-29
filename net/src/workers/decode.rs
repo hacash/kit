@@ -9,8 +9,8 @@ use node::network::{
     SendError, SourceId,
 };
 use node::LocalChain;
-use p2p::{ConnectionId, InboundFrame};
 use sys::Bytes;
+use transport::{ConnectionId, InboundFrame};
 
 use super::{Binding, Shared};
 use crate::message_codec::{EncodedMessage, WireMessage};
@@ -22,7 +22,7 @@ pub(crate) struct Decode<C: ChainConfig + 'static, X: WireExtension> {
     pub(super) priority: Priority,
     packet: Option<EncodedMessage>,
     charge: usize,
-    raw_credit: Option<p2p::InboundCredit>,
+    raw_credit: Option<transport::InboundCredit>,
     lease: Option<IngressLease>,
     message: Option<WireMessage<LocalChain<C, X>>>,
     reply: Option<ReplyOnce<LocalChain<C, X>>>,

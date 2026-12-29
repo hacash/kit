@@ -5,7 +5,9 @@ edition.workspace = true
 
 [dependencies]
 sys = { package = "hacash-sys", path = "../../base/sys", features = ["terminal"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time", "net"] }
+runtime = { path = "../runtime" }
+futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
+server = { package = "hacash-api", path = "../../base/api", optional = true }
 chain = { path = "../chain", features = ["execute"], optional = true }
 node = { path = "../node", features = ["execute"], optional = true }
 db = { path = "../db", optional = true }
@@ -14,4 +16,5 @@ hacash-net = { path = "../net", optional = true }
 
 [features]
 default = []
+http = ["dep:server"]
 full-node = ["dep:chain", "dep:node", "dep:db", "dep:engine", "dep:hacash-net"]

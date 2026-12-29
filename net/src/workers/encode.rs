@@ -10,8 +10,8 @@ use node::network::{
     SendError, SourceId,
 };
 use node::LocalChain;
-use p2p::ConnectionId;
 use sys::Bytes;
+use transport::ConnectionId;
 
 use super::{Binding, Credit, Shared};
 use crate::message_codec::{CodecError, WireMessage};
@@ -32,7 +32,7 @@ impl<C: ChainConfig + 'static, X: WireExtension> Shared<C, X> {
             .peekable();
         let first = &targets.peek().ok_or(SendError::Disconnected)?.1;
         let estimated = first.codec.estimate(&message).map_err(map_codec_error)?;
-        let charge = estimated + p2p::FRAME_HEADER_SIZE;
+        let charge = estimated + transport::FRAME_HEADER_SIZE;
         let control = priority == Priority::High && charge <= super::CONTROL_FRAME_BYTES;
         let budget = if control {
             &self.control_out
@@ -99,7 +99,7 @@ impl<C: ChainConfig + 'static, X: WireExtension> Network<LocalChain<C, X>> for S
     fn request(&self, to: SourceId, query: Query) -> Result<Pending<LocalChain<C, X>>, SendError> {
         let id = ConnectionId::from_raw(to.0);
         let binding = self.binding(id).ok_or(SendError::Disconnected)?;
-        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let (sender, receiver) = futures::channel::oneshot::channel();
         let (request, cancel) = match binding.codec.calls.begin(query, sender) {
             Ok(call) => call,
             Err(error) => {
@@ -231,7 +231,7 @@ pub(super) fn encode<C: ChainConfig + 'static, X: WireExtension>(
                 drop(known);
                 match result {
                     Ok(()) => sent.push(peer),
-                    Err(p2p::SendError::Full) if attempt < 2 => retry.push(peer),
+                    Err(transport::SendError::Full) if attempt < 2 => retry.push(peer),
                     Err(_) => shared.close(peer.id),
                 }
             }
