@@ -56,7 +56,7 @@ where
         .ok_or_else(|| errc(codes::INVALID_FORMAT, "block overlay slot is empty"))?;
     let mut ctx = EngineContext::<P>::new(env, params, overlay, GasMeter::unstarted(), tx_ref, ext);
 
-    ctx.collect_receipts(receipt_features);
+    ctx.collect_outputs(receipt_features, simulation_logs.is_some());
 
     // The execution session ends before the transaction commits or rolls back.
     let run = {

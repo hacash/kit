@@ -41,6 +41,19 @@ pub fn fast_sync_with_progress<K: ExecutionConfig>(
     source: TrustedLinearSource,
     options: SyncOptions,
     read: impl Fn(u64, Hash) -> Ret<FastBody> + Sync,
+    published: impl FnMut(ParentBind),
+) -> Ret<FastSyncReport> {
+    let result = fast_sync_segment(engine, source, options, read, published);
+    engine.storage().flush()?;
+    result
+}
+
+// Boot owns a single replay session spanning multiple bounded ranges.
+pub(crate) fn fast_sync_segment<K: ExecutionConfig>(
+    engine: &Arc<Engine<K>>,
+    source: TrustedLinearSource,
+    options: SyncOptions,
+    read: impl Fn(u64, Hash) -> Ret<FastBody> + Sync,
     mut published: impl FnMut(ParentBind),
 ) -> Ret<FastSyncReport> {
     let first = source.start_height;

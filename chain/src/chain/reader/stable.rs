@@ -71,6 +71,14 @@ impl<C: ChainConfig> StableBlocks<'_, C> {
         Ok(Some(block))
     }
 
+    /// Configured inclusive retention boundary for derived receipt projections.
+    /// Individual receipts can still be absent inside this window.
+    pub fn receipt_pruned_through(&self) -> u64 {
+        self.reader.receipt_config()
+            .filter(|config| config.keep_blocks != 0)
+            .map_or(0, |config| self.tip.height.saturating_sub(config.keep_blocks))
+    }
+
     pub fn receipts(&self, height: u64) -> Ret<Option<Arc<::engine::receipts::BlockReceipts>>> {
         let Some(hash) = self.hash(height)? else {
             return Ok(None);

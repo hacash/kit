@@ -94,6 +94,15 @@ pub trait BootStore: Send + Sync {
 
 /// Committed state storage. Each backend synchronizes its own publications.
 pub trait Storage: Send + Sync {
+    fn flush_interval(&self) -> Option<std::time::Duration> {
+        None
+    }
+
+    /// Finish deferred commits in dependency order, without advancing the chain.
+    fn flush(&self) -> Rerr {
+        Ok(())
+    }
+
     fn receipt_config(&self) -> Option<ReceiptConfig> {
         None
     }

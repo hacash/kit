@@ -64,7 +64,7 @@ impl<C: ChainConfig> EventProfile<C> {
         r::Features::from_groups(COMMON.iter().chain(self.features).map(|&(_, group)| group))
     }
 
-    pub(super) fn names(self, features: &r::Features) -> Vec<&'static str> {
+    pub fn names(self, features: &r::Features) -> Vec<&'static str> {
         COMMON
             .iter()
             .chain(self.features)
@@ -99,7 +99,7 @@ impl<C: ChainConfig> EventProfile<C>
 where
     ActionOf<C::Engine>: ActionDescribe,
 {
-    pub(super) fn block_events(
+    pub fn block_events(
         self,
         r: &BlockReceipts,
         unit: &str,
@@ -186,7 +186,7 @@ where
         self.tx_events(r, tx, &block.features, unit, ctx)
     }
 
-    pub(super) fn tx_events(
+    pub fn tx_events(
         self,
         r: &r::TxReceipt,
         tx: &ChainTx<C>,

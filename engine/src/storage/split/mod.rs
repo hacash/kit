@@ -20,6 +20,9 @@ pub use snapshot::StoredState;
 use snapshot::{decode_manifest, encode_manifest, key_with};
 
 const MANIFEST: &[u8] = b"\0split";
+// Closing a buffered database may promote pending writes even after another
+// file failed to sync. A promoted state is usable only after its dependencies.
+const UNSEALED: &[u8] = b"\0split.pending";
 // State-side height range encoding. Its version is independent of the
 // event payload and receipt database formats.
 const COVERAGE: &[u8] = b"\0receipts.v2";
@@ -35,9 +38,9 @@ type Rows<V> = Vec<(Vec<u8>, Option<V>)>;
 /// write or failure taking the snapshot of a just-written generation.
 pub struct SplitStorage {
     block: Box<dyn BlockDB>,
-    state: Box<dyn StateDB>,
     receipt_config: Option<ReceiptConfig>,
     receipts: Option<Box<dyn ReceiptStore>>,
+    state: Box<dyn StateDB>,
     owner: Arc<()>,
     // Separate the writer lock from publication: readers can pin the last
     // published snapshot during database IO.
@@ -57,8 +60,20 @@ struct SplitSnapshot {
 }
 
 impl SplitStorage {
+    /// Check an offline state file before trusting its checkpoint.
+    pub fn check_sealed(db: &dyn DBRead) -> Rerr {
+        if db.get(UNSEALED)?.is_some() {
+            return Err(state_corrupt(
+                "state closed before its dependencies were durable",
+            ));
+        }
+        Ok(())
+    }
+
     /// Read only the formal checkpoint, independently of optional receipt storage.
     pub fn stored_checkpoint(db: &dyn StateDB) -> Ret<Checkpoint> {
+        let db = db.snapshot()?;
+        Self::check_sealed(db.as_ref())?;
         let manifest = db
             .get(MANIFEST)?
             .ok_or_else(|| state_corrupt("missing state checkpoint"))?;
@@ -106,6 +121,7 @@ impl SplitStorage {
         receipts: Option<Box<dyn ReceiptStore>>,
     ) -> Ret<Arc<Self>> {
         let db = state.snapshot()?;
+        Self::check_sealed(db.as_ref())?;
         let owner = Arc::new(());
         let canonical_tip = block.canonical_tip()?;
         let published = match db.get(MANIFEST)? {
@@ -238,6 +254,13 @@ impl SplitStorage {
         Ok(frozen)
     }
 
+    fn prune_floor(&self, height: u64) -> Option<u64> {
+        self.receipt_config
+            .as_ref()
+            .filter(|config| config.keep_blocks != 0)
+            .map(|config| height.saturating_sub(config.keep_blocks).saturating_add(1))
+    }
+
     /// Keep the prune floor, log contents and pinned coverage in the same read view.
     /// Appends above the published checkpoint cannot affect this lookup.
     fn committed_receipt(
@@ -249,7 +272,12 @@ impl SplitStorage {
         let Some(current) = current else {
             return Ok(None);
         };
-        if height == 0 || height > current.checkpoint.height() {
+        let tip = current.checkpoint.height();
+        if height == 0
+            || height > tip
+            || (self.state.flush_interval().is_some()
+                && self.prune_floor(tip).is_some_and(|floor| height < floor))
+        {
             return Ok(None);
         }
         let coverage = Coverage::decode(current.db.get(COVERAGE)?)?;

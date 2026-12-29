@@ -133,4 +133,8 @@ pub(in crate::network) fn run<N: NodeConfig>(
             dl.cancel.store(true, Ordering::Release);
         }
     });
+    // The scoped apply worker has stopped, including any last in-flight segment.
+    if let Err(error) = node.flush() {
+        node.report_failure(error);
+    }
 }

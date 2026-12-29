@@ -160,6 +160,8 @@ impl Database {
         // owned by the returned Database for as long as LevelDB borrows it.
         let handle = unsafe {
             leveldb_options_set_create_if_missing(options.as_ptr(), u8::from(create));
+            // Read legacy Snappy tables but keep new tables readable by older builds.
+            leveldb_options_set_compression(options.as_ptr(), Compression::No);
             leveldb_options_set_paranoid_checks(options.as_ptr(), 1);
             if let Some(cache) = &cache {
                 leveldb_options_set_write_buffer_size(options.as_ptr(), SMALL_WRITE_BUFFER_BYTES);

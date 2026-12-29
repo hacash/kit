@@ -88,6 +88,8 @@ impl<C: ChainConfig> Chain<C> {
         if marker.is_some() {
             engine.record_recoverable(durable.as_ref(), &RecoveryState::default())?;
         }
+        // Release the startup generation before replay starts committing batches.
+        drop(durable);
         let stable_target = root.height.max(confirmed);
         replay_prefix(&engine, stable_target, stopping, &report)?;
         self.restore(false, stopping, &|_| {})

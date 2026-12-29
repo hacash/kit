@@ -25,6 +25,7 @@ struct EngineLedger<'tx, P: ProtocolTypes> {
     params: &'tx ParamTable,
     state: TxLayers,
     logs: Vec<LogEntry>,
+    diagnostic_logs: bool,
     ast_log_marks: Vec<(usize, usize)>,
     receipt_features: base::receipt::Features,
     receipt_events: Vec<Event>,
@@ -70,6 +71,7 @@ impl<'tx, P: ExecutionConfig> EngineContext<'tx, P> {
                 env,
                 params,
                 logs: Vec::new(),
+                diagnostic_logs: true,
                 ast_log_marks: Vec::new(),
                 receipt_features: Default::default(),
                 receipt_events: Vec::new(),
@@ -129,8 +131,13 @@ impl<'tx, P: ExecutionConfig> EngineContext<'tx, P> {
         }
     }
 
-    pub(crate) fn collect_receipts(&mut self, features: base::receipt::Features) {
+    pub(crate) fn collect_outputs(
+        &mut self,
+        features: base::receipt::Features,
+        diagnostic_logs: bool,
+    ) {
         self.ledger.receipt_features = features;
+        self.ledger.diagnostic_logs = diagnostic_logs;
     }
 
     /// A detached simulation reads the ledger after AST scopes have settled.

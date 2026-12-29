@@ -90,6 +90,22 @@ impl<E: ExecutionConfig> ForkRead<'_, E> {
         self.branch.tip().bind()
     }
 
+    /// Visit the selected branch, including uncommitted overlay writes and
+    /// deletions. As with point reads, publish results only after read_head
+    /// validates the captured branch.
+    pub fn scan_state(&self, mut visit: impl FnMut(&[u8], &[u8]) -> sys::Rerr) -> sys::Rerr {
+        let mut result = Ok(());
+        self.tree
+            .engine
+            .storage()
+            .scan_state(self.snapshot.as_ref(), &mut |key, value| {
+                if result.is_ok() {
+                    result = visit(key, value);
+                }
+            })?;
+        result
+    }
+
     pub fn stable_height(&self) -> u64 {
         self.branch.stable_height()
     }

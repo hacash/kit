@@ -5,7 +5,7 @@ use std::sync::Arc;
 use field::Hash;
 use sys::{errc, Bytes, Rerr, Ret};
 
-use super::{corrupt, key_with, writes_frozen, SplitStorage, META, STATE};
+use super::{corrupt, key_with, writes_frozen, SplitStorage, META, STATE, UNSEALED};
 use crate::receipts::{BlockReceipts, ReceiptConfig};
 use crate::state::{
     durable_ancestor, empty_placeholder_snapshot, genesis_snapshot_id, Checkpoint, StateSnapshot,
@@ -16,7 +16,51 @@ use crate::storage::{
 };
 use crate::{codes, commit};
 
+impl SplitStorage {
+    // The same writer guard covers publication, pruning and the entire barrier.
+    // Only seal state once both dependencies are durable.
+    fn flush_locked(&self, frozen: &mut bool) -> Rerr {
+        let persist = || -> Rerr {
+            self.block.flush()?;
+            if let Some(store) = &self.receipts {
+                store.flush()?;
+            }
+            if self.state.get(UNSEALED)?.is_some() {
+                self.state.write_sync(&[super::DBWrite {
+                    key: UNSEALED,
+                    value: None,
+                }])?;
+            }
+            self.state.flush()?;
+            if let Some(store) = &self.receipts {
+                if let Some(floor) = self.prune_floor(self.checkpoint().height()) {
+                    let _view = self.receipt_view.write().map_err(|_| writes_frozen())?;
+                    store.prune_before(floor)?;
+                    store.flush()?;
+                }
+            }
+            Ok(())
+        };
+        persist().map_err(|error| {
+            *frozen = true;
+            uncertain("database flush", error)
+        })
+    }
+}
+
 impl Storage for SplitStorage {
+    fn flush_interval(&self) -> Option<std::time::Duration> {
+        self.state.flush_interval()
+    }
+
+    fn flush(&self) -> Rerr {
+        if self.flush_interval().is_none() {
+            return Ok(());
+        }
+        let mut frozen = self.writer()?;
+        self.flush_locked(&mut frozen)
+    }
+
     fn receipt_config(&self) -> Option<ReceiptConfig> {
         self.receipt_config.clone()
     }
@@ -46,6 +90,9 @@ impl Storage for SplitStorage {
     fn prune_receipts(&self, before: u64) -> Rerr {
         let mut frozen = self.writer()?;
         if let Some(store) = &self.receipts {
+            if self.flush_interval().is_some() {
+                self.flush_locked(&mut frozen)?;
+            }
             let limit = before.min(self.checkpoint().height().saturating_add(1));
             let _view = self.receipt_view.write().map_err(|_| writes_frozen())?;
             store.prune_before(limit).map_err(|error| {

@@ -74,6 +74,9 @@ impl<P: ProtocolTypes> Ledger for EngineLedger<'_, P> {
         }
         self.logs.push(entry);
     }
+    fn wants_diagnostic_logs(&self) -> bool {
+        self.diagnostic_logs
+    }
     fn emit_diagnostic_log(&mut self, topic: &str, data: &[u8]) {
         self.logs.push(LogEntry {
             topic: topic.to_owned(),

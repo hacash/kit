@@ -15,7 +15,7 @@ engine = { path = "../engine" }
 field = { path = "../../protocol/field" }
 fs2 = { version = "0.4.3", optional = true }
 hacash-leveldb = { path = "leveldb", features = ["native"], optional = true }
-redb = { version = "3.1", optional = true }
+redb = { version = "=5.0.1", optional = true }
 tempfile = { version = "3.22", optional = true }
 
 [target.'cfg(unix)'.dependencies]

@@ -22,6 +22,7 @@ use crate::{codes, genesis};
 
 mod block;
 mod execution;
+mod flush;
 mod input;
 mod trial;
 pub use trial::{Trial, TrialOutcome};
@@ -34,6 +35,7 @@ pub struct Engine<K: ExecutionConfig> {
     mint_params: MintParams,
     shared: K::Shared,
     identity: Arc<(u32, Hash)>,
+    _flush: Option<flush::Worker>,
     storage: Arc<dyn Storage>,
 }
 
@@ -77,6 +79,7 @@ impl<K: ExecutionConfig> Engine<K> {
             mint_params,
             shared,
             identity,
+            _flush: flush::Worker::start(&storage)?,
             storage,
         }))
     }

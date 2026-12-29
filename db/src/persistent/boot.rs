@@ -161,9 +161,10 @@ impl BootStore for Database {
                 "receipt replay retained temporary storage",
             ));
         }
+        replay_store.flush()?;
         drop(replay_store);
         fs::remove_dir_all(&temp_state).map_err(|error| path_error(&temp_state, error))?;
-        if self.sync {
+        if self.sync_receipt_layout() {
             for entry in
                 fs::read_dir(&temp_receipts).map_err(|error| path_error(&temp_receipts, error))?
             {
@@ -182,18 +183,18 @@ impl BootStore for Database {
             .and_then(|()| manifest.write_all(target.hash().as_ref()))
             .and_then(|()| manifest.write_all(&coverage))
             .map_err(|error| path_error(&manifest_path, error))?;
-        if self.sync {
+        if self.sync_receipt_layout() {
             manifest
                 .sync_all()
                 .map_err(|error| path_error(&manifest_path, error))?;
         }
         drop(manifest);
-        if self.sync {
+        if self.sync_receipt_layout() {
             sync_dir(stage.path())?;
         }
         let pending = self.receipt_pending_path(version);
         fs::rename(stage.path(), &pending).map_err(|error| path_error(&pending, error))?;
-        if self.sync {
+        if self.sync_receipt_layout() {
             sync_dir(&self.root)?;
         }
         self.finish_receipt_rebuild(version, state.as_ref())

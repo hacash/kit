@@ -10,6 +10,11 @@ use super::{Chain, ChainConfig};
 use crate::checkpoint_commit::{ChainCommit, CommitReceipt};
 
 impl<C: ChainConfig> Chain<C> {
+    /// Persist the latest completed checkpoint, without selecting another head.
+    pub fn flush(&self) -> Rerr {
+        self.engine.storage().flush()
+    }
+
     /// Capture the recoverable head and branches for a storage worker. An
     /// optional stable target must be an ancestor of the current head.
     pub fn prepare_commit(&mut self, stable: Option<&Hash>) -> Ret<ChainCommit<C::Engine>> {

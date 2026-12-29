@@ -159,7 +159,7 @@ impl<K: ExecutionConfig> Engine<K> {
                 // Dropping the block overlay discards all earlier writes too.
                 TxExecution::Rejected(error) => return Err(error),
             };
-            total_fee = total_fee.add_mode_u64(&txref.tx().fee_got())?;
+            total_fee = total_fee.add_exact(&txref.tx().fee_got())?;
             if let Some(records) = &mut records {
                 records.push(TxReceipt {
                     gas_used: if features.any(GAS) { gas_used } else { 0 },
@@ -169,17 +169,16 @@ impl<K: ExecutionConfig> Engine<K> {
             }
         }
 
-        // Fee settlement (§6.3): the fee_got sum goes to the prelude's
-        // fee_receiver when positive. The credit rides the composite
-        // corestate hac leg — the same record the execution fee debit
-        // (protocol §8.6 step 7) moves, so settled fees stay in one layout.
+        // The prelude has already credited and rounded the reward. Settle
+        // gross fees once against the post-transaction balance. Combining
+        // the two credits would let independently burned tails carry over.
         if total_fee.is_positive() {
             if let Some(receiver) = fee_receiver {
                 let mut writer = BlockOverlayWrite::new(
                     slot.as_mut().expect("overlay present").as_mut(),
                     self.address_policy().context(),
                 );
-                base::corestate::hac_add(&mut writer, &receiver, &total_fee)?;
+                let loss = base::corestate::hac_miner_credit(&mut writer, &receiver, &total_fee)?;
                 if features.contains(protocol::receipt::FEE_CREDIT.selector()) {
                     block_events.push(Event::new(
                         ActionPath::default(),
@@ -189,17 +188,15 @@ impl<K: ExecutionConfig> Engine<K> {
                         },
                     ));
                 }
-                if features.any(crate::receipts::BURN)
-                    && receiver == base::corestate::BLACKHOLE_ADDR
-                {
-                    block_events.push(Event::new(
-                        ActionPath::default(),
-                        EventData::Burn {
-                            owner: receiver,
-                            asset: base::action::TransferAsset::Hac(total_fee.clone()),
-                            kind: crate::receipts::BURN_FEE_CREDIT_KIND,
-                        },
-                    ));
+                if features.any(crate::receipts::BURN) {
+                    if let Some(burn) = EventData::miner_burn(
+                        receiver,
+                        &total_fee,
+                        loss,
+                        crate::receipts::BURN_FEE_CREDIT_KIND,
+                    ) {
+                        block_events.push(Event::new(ActionPath::default(), burn));
+                    }
                 }
             }
         }

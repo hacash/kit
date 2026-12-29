@@ -31,6 +31,15 @@ impl<C: ChainConfig> EventProfile<C>
 where
     ActionOf<C::Engine>: ActionDescribe,
 {
+    /// Resolve nested receipt paths using the same branch rules as the JSON API.
+    pub fn source_action<'a>(
+        self,
+        actions: &'a [ActionOf<C::Engine>],
+        event: &Event,
+    ) -> Option<&'a ActionOf<C::Engine>> {
+        source(actions, event.path.as_slice())
+    }
+
     pub(crate) fn event(
         self,
         e: &Event,
@@ -110,7 +119,7 @@ where
                 json!({"type":"fee_credit","receiver":receiver.to_readable(),"amount":amount.to_unit_string(unit)})
             }
             Extension { kind, data } => {
-                let action = source(actions, e.path.as_slice());
+                let action = self.source_action(actions, e);
                 (self.extension)(*kind, data, unit, action)?
                     .unwrap_or_else(|| json!({"type":"raw","data":data.to_hex()}))
             }

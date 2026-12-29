@@ -3,6 +3,7 @@
 mod fast;
 use std::sync::atomic::AtomicBool;
 
+pub(crate) use fast::fast_sync_segment;
 pub use fast::{fast_sync, fast_sync_with_progress, FastBody, FastSyncReport};
 use sys::{errc, Bytes, Rerr, Ret};
 
@@ -33,14 +34,16 @@ impl<C: ChainConfig> Chain<C> {
         options: SyncOptions,
         now: impl FnMut() -> u64,
     ) -> Ret<SyncReport> {
-        self.sync_inputs(
+        let result = self.sync_inputs(
             |stop| Ok(source.next_block(stop)?.map(|raw| (raw, None))),
             |preparer, raw| preparer.prepare_block(raw),
             options,
             now,
             false,
             None,
-        )
+        );
+        self.flush()?;
+        result
     }
 
     /// Apply a bounded batch of already decoded network blocks in parent order.

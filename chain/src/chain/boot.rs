@@ -11,7 +11,7 @@ use sys::{errc, Rerr, Ret};
 
 use super::recovery::recovery_error;
 use super::{Chain, ChainConfig, ChainOptions};
-use crate::sync::{fast_sync_with_progress, FastBody, SyncOptions};
+use crate::sync::{fast_sync_segment, FastBody, SyncOptions};
 
 /// Fixed-depth chains derive stability from height. External chains supply
 /// the last verified, locally applied anchor from their settlement history
@@ -211,14 +211,16 @@ impl<C: ChainConfig> Chain<C> {
             check_stopping(&stopping)?;
             Ok(chain)
         };
-        match attempt() {
+        let chain = match attempt() {
             Err(error) if error.is(::engine::codes::STATE_CORRUPT) => {
                 check_stopping(&stopping)?;
                 store.quarantine(version)?;
                 attempt()
             }
             result => result,
-        }
+        }?;
+        chain.flush()?;
+        Ok(chain)
     }
 }
 
@@ -243,7 +245,7 @@ pub(super) fn replay_prefix<K: ExecutionConfig>(
             })
             .collect::<Ret<Vec<_>>>()?;
         let source = TrustedLinearSource::covering(chain_id, genesis, height + 1, hashes.into())?;
-        let report = fast_sync_with_progress(
+        let report = fast_sync_segment(
             engine,
             source,
             SyncOptions::default(),

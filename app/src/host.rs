@@ -324,6 +324,7 @@ where
         }
         self.extensions.join_indexed(&host.app);
         handle.wait_for_work();
+        report_cleanup(handle, "storage flush", host.node.flush());
         if let Some(index) = self.index.take() {
             let result = if failed(handle) {
                 index.join()

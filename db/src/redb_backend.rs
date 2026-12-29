@@ -1,9 +1,12 @@
 use std::fmt::Display;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use redb::{
-    Database, Durability, ReadOnlyTable, ReadableDatabase, ReadableTableMetadata, TableDefinition,
+    Database, Durability, ReadOnlyTable, ReadableDatabase, ReadableTable, ReadableTableMetadata,
+    TableDefinition,
 };
 use sys::kv::{codes, DBRead, DBWrite, StateDB};
 use sys::{errc, Error, Rerr, Ret};
@@ -16,6 +19,7 @@ const SMALL_MACHINE_CACHE: usize = 32 * 1024 * 1024;
 pub struct RedbDB {
     db: Arc<Database>,
     durability: Durability,
+    dirty: AtomicBool,
 }
 
 impl RedbDB {
@@ -45,6 +49,7 @@ impl RedbDB {
         .map_err(read_error)?;
         let store = Self {
             db: Arc::new(db),
+            dirty: AtomicBool::new(false),
             durability: if sync {
                 Durability::Immediate
             } else {
@@ -99,7 +104,26 @@ impl StateDB for RedbDB {
     }
 
     fn write_sync(&self, writes: &[DBWrite<'_>]) -> Rerr {
-        self.write_batch(writes, self.durability)
+        self.write_batch(writes, self.durability)?;
+        if matches!(self.durability, Durability::None) {
+            self.dirty.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn flush_interval(&self) -> Option<Duration> {
+        matches!(self.durability, Durability::None).then_some(Duration::from_secs(300))
+    }
+
+    fn flush(&self) -> Rerr {
+        if !self.dirty.swap(false, Ordering::AcqRel) {
+            return Ok(());
+        }
+        // An Immediate commit covers all prior None transactions in this file.
+        self.write_batch(&[], Durability::Immediate)
+            .inspect_err(|_| {
+                self.dirty.store(true, Ordering::Release);
+            })
     }
 
     fn get(&self, key: &[u8]) -> Ret<Option<Vec<u8>>> {

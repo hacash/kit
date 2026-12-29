@@ -85,7 +85,24 @@ impl<E: ExecutionConfig> ChainCommit<E> {
     }
 
     pub fn write(self) -> CommitReceipt {
-        let result = catch_unwind(AssertUnwindSafe(|| self.write_inner())).unwrap_or_else(|_| {
+        self.commit(true)
+    }
+
+    // A download consists of many ordered segments. Its owner flushes at
+    // the session boundary; the engine also flushes while it is in progress.
+    pub(crate) fn write_buffered(self) -> CommitReceipt {
+        self.commit(false)
+    }
+
+    fn commit(self, flush: bool) -> CommitReceipt {
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let snapshot = self.write_inner()?;
+            if flush {
+                self.engine.storage().flush()?;
+            }
+            Ok(snapshot)
+        }))
+        .unwrap_or_else(|_| {
             Err(errc(
                 "chain_commit_panicked",
                 "storage worker panicked during commit",

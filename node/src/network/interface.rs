@@ -119,6 +119,10 @@ pub trait NetworkChain: ChainApi {
         None
     }
     fn head(&self) -> Ret<ParentBind>;
+    /// Complete deferred writes at the end of a download session.
+    fn flush(&self) -> sys::Rerr {
+        Ok(())
+    }
     fn stable(&self) -> Ret<ParentBind> {
         Ok(ParentBind {
             height: 0,

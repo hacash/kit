@@ -92,11 +92,12 @@ impl<E: ExecutionConfig> ForkTree<E> {
         } else {
             None
         };
-        inner.durable = durable;
+        let previous_durable = std::mem::replace(&mut inner.durable, durable);
         inner.checkpoint = checkpoint;
         inner.publication = Publication::Ready;
         let tip = inner.root.bind();
         drop(inner);
+        drop(previous_durable);
         if previous.is_some() {
             self.stable_changes.publish(tip);
         }

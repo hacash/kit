@@ -34,6 +34,14 @@ impl StateDB for LockedDB {
         self.db.write_sync(writes)
     }
 
+    fn flush_interval(&self) -> Option<std::time::Duration> {
+        self.db.flush_interval()
+    }
+
+    fn flush(&self) -> Rerr {
+        self.db.flush()
+    }
+
     fn get(&self, key: &[u8]) -> Ret<Option<Vec<u8>>> {
         self.db.get(key).map_err(|e| classify_state(self.state, e))
     }

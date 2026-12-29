@@ -118,7 +118,7 @@ impl<C: ChainConfig> Chain<C> {
             let (send_receipt, receipts) = mpsc::channel();
             scope.spawn(move || {
                 while let Ok(job) = write_jobs.recv() {
-                    if send_receipt.send(job.write()).is_err() {
+                    if send_receipt.send(job.write_buffered()).is_err() {
                         break;
                     }
                 }

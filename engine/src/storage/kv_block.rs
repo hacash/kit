@@ -143,6 +143,7 @@ impl KvBlockDB {
         if read.get(CURSOR)?.is_none() && !rows.iter().any(|(key, _)| key.as_slice() == CURSOR) {
             rows.push((CURSOR.to_vec(), Some(&[0; 8])));
         }
+        drop(read);
         let writes: Vec<_> = rows
             .iter()
             .map(|(key, value)| DBWrite { key, value: *value })
@@ -154,6 +155,10 @@ impl KvBlockDB {
 }
 
 impl BlockDB for KvBlockDB {
+    fn flush(&self) -> Rerr {
+        self.db.flush()
+    }
+
     fn get(&self, hash: &Hash) -> Ret<Option<(u64, Vec<u8>)>> {
         self.db
             .get(&block_key(hash))?

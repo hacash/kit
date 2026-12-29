@@ -9,7 +9,7 @@ native = ["dep:leveldb-sys", "dep:libc", "dep:sys", "dep:windows-sys"]
 
 [dependencies]
 sys = { package = "hacash-sys", path = "../../../base/sys", optional = true }
-leveldb-sys = { package = "cruzbit-leveldb-sys", version = "=1.0.1", optional = true }
+leveldb-sys = { package = "cruzbit-leveldb-sys", version = "=1.0.1", features = ["snappy"], optional = true }
 libc = { version = "0.2", optional = true }
 
 [target.'cfg(windows)'.dependencies]

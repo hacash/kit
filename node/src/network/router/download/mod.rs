@@ -156,13 +156,21 @@ where
         }
     }
 
+    fn flush_download(&self) -> bool {
+        if let Err(error) = self.node.flush() {
+            self.node.report_failure(error);
+            return false;
+        }
+        true
+    }
+
     pub(super) fn end_sync(&mut self, source: SourceId, reason: &str, penalize: bool) {
-        sync_log(format_args!("[Sync] peer={source:?} ended: {reason}"));
         if penalize {
             self.cool_peer(source);
         }
         if let Some(Sync::Download(dl)) = self.sync.as_mut() {
             if dl.executing.is_some() {
+                sync_log(format_args!("[Sync] peer={source:?} stopping: {reason}"));
                 dl.abandoned = true;
                 dl.cancel.store(true, Ordering::Release);
                 dl.ready.clear();
@@ -170,8 +178,13 @@ where
                 dl.retry_at = None;
                 return;
             }
+            if !self.flush_download() {
+                self.sync = None;
+                return;
+            }
         }
         self.sync = None;
+        sync_log(format_args!("[Sync] peer={source:?} ended: {reason}"));
     }
 
     /// Intersect the advertised service with local memory and request limits.

@@ -8,7 +8,7 @@ use sys::{errc, Rerr, Ret};
 
 use super::{
     corrupt, encode_manifest, key_with, Rows, SplitSnapshot, SplitStorage, COVERAGE, MANIFEST,
-    META, STATE,
+    META, STATE, UNSEALED,
 };
 use crate::state::{Checkpoint, ParentBind, StateSnapshot, VersionStep};
 use crate::storage::kv_block::checked::CommitScope;
@@ -35,6 +35,10 @@ impl SplitStorage {
             .chain(std::iter::once(DBWrite {
                 key: MANIFEST,
                 value: Some(&manifest),
+            }))
+            .chain(self.state.flush_interval().map(|_| DBWrite {
+                key: UNSEALED,
+                value: Some(&[]),
             }))
             .collect();
         let publish = || {
@@ -249,16 +253,11 @@ impl SplitStorage {
         if let Some(encoded) = encoded_coverage.as_deref() {
             rows.push((COVERAGE.to_vec(), Some(encoded)));
         }
+        // Buffered stores enforce the read floor immediately but cannot delete
+        // rows needed by the previous on-disk checkpoint until the barrier.
         let prune_before = self
-            .receipt_config
-            .as_ref()
-            .filter(|c| c.keep_blocks != 0)
-            .map(|c| {
-                checkpoint
-                    .height()
-                    .saturating_sub(c.keep_blocks)
-                    .saturating_add(1)
-            });
+            .prune_floor(checkpoint.height())
+            .filter(|_| self.state.flush_interval().is_none());
         self.publish(&mut frozen, checkpoint, marker, rows, prune_before)
     }
 }

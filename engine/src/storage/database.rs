@@ -7,6 +7,10 @@ use sys::{Bytes, Rerr, Ret};
 
 /// A durable, append-only database of immutable block bodies keyed by hash.
 pub trait BlockDB: Send + Sync {
+    fn flush(&self) -> Rerr {
+        Ok(())
+    }
+
     fn get(&self, hash: &Hash) -> Ret<Option<(u64, Vec<u8>)>>;
 
     /// Read a body with ownership suitable for decoding or sharing.
@@ -50,6 +54,10 @@ pub trait BlockDB: Send + Sync {
 /// Independent storage, injected by a host. Batch writes must be atomic.
 /// The prune floor distinguishes explicitly removed records from missing data.
 pub trait ReceiptStore: Send + Sync {
+    fn flush(&self) -> Rerr {
+        Ok(())
+    }
+
     fn write_receipts(&self, records: &[(u64, Arc<BlockReceipts>)]) -> Rerr;
     fn load_receipt(&self, height: u64) -> Ret<Option<Arc<BlockReceipts>>>;
     fn pruned_before(&self) -> Ret<u64>;

@@ -36,6 +36,7 @@ where
         "addresses": tx.addrs().iter().map(Address::to_readable).collect::<Vec<_>>(),
         "fee": tx.fee().to_unit_string(unit),
         "fee_got": tx.fee_got().to_unit_string(unit),
+        "size": t.bytes().len(),
         "billing_size": tx.billing_size(policy)?,
         "action_count": tx.actions().len()
     });

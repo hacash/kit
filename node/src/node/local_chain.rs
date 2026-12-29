@@ -116,6 +116,10 @@ impl<C: ChainConfig + 'static, X: ExtensionObject> NetworkChain for LocalChain<C
     type BlockRef = NetworkBlock<C>;
     type Ext = X;
 
+    fn flush(&self) -> sys::Rerr {
+        self.writer()?.flush()
+    }
+
     fn max_network_block_bytes(&self) -> Option<usize> {
         let max = self.codec().block_size_limit();
         (max != usize::MAX).then_some(max)

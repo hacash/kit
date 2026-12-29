@@ -80,7 +80,9 @@ fn inspect_state<T>(
         Backend::Redb => {
             let file = dir.join("data.redb");
             check_entry(&file, false)?;
-            crate::redb_backend::read_only(&file)?
+            let snapshot = crate::redb_backend::read_only(&file)?;
+            engine::storage::SplitStorage::check_sealed(snapshot.as_ref())?;
+            snapshot
         }
         #[cfg(feature = "leveldb")]
         Backend::LevelDb => {

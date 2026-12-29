@@ -74,6 +74,13 @@ impl<N: NodeConfig> Node<N> {
         self.chain.as_ref()
     }
 
+    pub fn flush(&self) -> Rerr
+    where
+        N::Chain: NetworkChain,
+    {
+        self.chain.flush()
+    }
+
     /// Standalone transaction budget for an adapter before decoding.
     pub fn max_tx_bytes(&self) -> usize {
         self.max_tx_bytes

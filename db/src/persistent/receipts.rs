@@ -70,18 +70,20 @@ impl Database {
                     ));
                 }
                 fs::rename(&active, &previous).map_err(|error| path_error(&active, error))?;
-                if self.sync {
+                if self.sync_receipt_layout() {
                     sync_dir(&pending)?;
                     sync_dir(&self.root)?;
                 }
             }
             fs::rename(&staged, &active).map_err(|error| path_error(&staged, error))?;
-            if self.sync {
+            if self.sync_receipt_layout() {
                 sync_dir(&pending)?;
                 sync_dir(&self.root)?;
             }
         }
         SplitStorage::replace_receipt_coverage(state, &manifest[40..])?;
+        // Keep the recovery journal until the new coverage is durable.
+        state.flush()?;
         if self.exists(&previous)? {
             let timestamp = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -94,7 +96,7 @@ impl Database {
                 return Err(errc("database_backup", "receipt backup already exists"));
             }
             fs::rename(&previous, &backup).map_err(|error| path_error(&previous, error))?;
-            if self.sync {
+            if self.sync_receipt_layout() {
                 sync_dir(&pending)?;
                 sync_dir(&self.root)?;
             }
@@ -107,7 +109,7 @@ impl Database {
             .map_err(|error| path_error(&self.root, error))?;
         fs::rename(&pending, retired.path().join("journal"))
             .map_err(|error| path_error(&pending, error))?;
-        if self.sync {
+        if self.sync_receipt_layout() {
             sync_dir(retired.path())?;
             sync_dir(&self.root)?;
         }
@@ -128,7 +130,7 @@ impl Database {
                     return Err(errc("database_backup", "receipt backup already exists"));
                 }
                 fs::rename(&receipts, &backup).map_err(|error| path_error(&receipts, error))?;
-                if self.sync {
+                if self.sync_receipt_layout() {
                     sync_dir(&self.root)?;
                 }
             }

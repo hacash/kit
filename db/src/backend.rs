@@ -18,12 +18,15 @@ impl Backend {
         }
     }
 
-    pub fn require_available(self) -> Ret<()> {
-        let available = match self {
+    pub fn is_available(self) -> bool {
+        match self {
             Self::LevelDb => cfg!(feature = "leveldb"),
             Self::Redb => cfg!(feature = "redb"),
-        };
-        if !available {
+        }
+    }
+
+    pub fn require_available(self) -> Ret<()> {
+        if !self.is_available() {
             return Err(errc(
                 "database_backend_unavailable",
                 format!(

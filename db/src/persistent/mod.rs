@@ -74,6 +74,12 @@ impl Database {
         self
     }
 
+    // A receipt generation switch must survive independently of the next
+    // periodic redb commit. Preserve LevelDB's configured sync policy.
+    fn sync_receipt_layout(&self) -> bool {
+        self.sync || self.backend == Backend::Redb
+    }
+
     /// Legacy, best-effort side recovery hints. Absence is normal.
     fn read_side_hashes(&self) -> Ret<Vec<field::Hash>> {
         let path = self.root.join("side_hash_list");
@@ -125,33 +131,57 @@ impl Database {
         Ok(())
     }
 
+    /// Inspect the archive without opening or creating a database. The locked
+    /// open still validates each member against the selected backend.
+    pub fn existing_backend(root: &Path) -> Ret<Option<Backend>> {
+        let block = root.join(BLOCK_DB);
+        if root.as_os_str().is_empty() || !block.try_exists().map_err(|e| path_error(&block, e))? {
+            return Ok(None);
+        }
+        Self::member_backend(&block).map(Some)
+    }
+
+    fn member_backend(directory: &Path) -> Ret<Backend> {
+        check_entry(directory, true)?;
+        let marker = directory.join(".hacash-backend");
+        match fs::symlink_metadata(&marker) {
+            Ok(_) => {
+                check_entry(&marker, false)?;
+                let text = fs::read_to_string(&marker).map_err(|e| path_error(&marker, e))?;
+                match text.as_str() {
+                    "leveldb\n" => return Ok(Backend::LevelDb),
+                    "redb\n" => return Ok(Backend::Redb),
+                    _ => {}
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // Legacy LevelDB archives predate the backend marker.
+                if directory.join("CURRENT").is_file() {
+                    return Ok(Backend::LevelDb);
+                }
+            }
+            Err(e) => return Err(path_error(&marker, e)),
+        }
+        Err(errc(
+            "database_backend_mismatch",
+            format!("{} has no recognized backend", directory.display()),
+        ))
+    }
+
     fn open_member(&self, directory: &Path, state: bool) -> Ret<Box<dyn StateDB>> {
         if !self.exists(directory)? {
             self.initialize_member(directory)?;
         }
-        check_entry(directory, true)?;
-        let marker = directory.join(".hacash-backend");
-        if self.exists(&marker)? {
-            check_entry(&marker, false)?;
-            let text = fs::read_to_string(&marker).map_err(|e| path_error(&marker, e))?;
-            if text != format!("{}\n", self.backend) {
-                return Err(errc(
-                    "database_backend_mismatch",
-                    format!(
-                        "{} does not match configured backend {}",
-                        directory.display(),
-                        self.backend
-                    ),
-                ));
-            }
-        } else {
-            // The older LevelDB layout has the native CURRENT and no backend marker.
-            if self.backend != Backend::LevelDb || !self.exists(&directory.join("CURRENT"))? {
-                return Err(errc(
-                    "database_backend_mismatch",
-                    format!("{} has no recognized backend", directory.display()),
-                ));
-            }
+        let existing = Self::member_backend(directory)?;
+        if existing != self.backend {
+            return Err(errc(
+                "database_backend_mismatch",
+                format!(
+                    "{} uses {existing}, configured backend is {}",
+                    directory.display(),
+                    self.backend
+                ),
+            ));
         }
         let path = match self.backend {
             Backend::LevelDb => directory.to_path_buf(),

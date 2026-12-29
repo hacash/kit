@@ -173,6 +173,10 @@ impl KvReceiptStore {
 }
 
 impl ReceiptStore for KvReceiptStore {
+    fn flush(&self) -> Rerr {
+        self.db.flush()
+    }
+
     fn write_receipts(&self, records: &[(u64, Arc<BlockReceipts>)]) -> Rerr {
         let floor = self.pruned_before()?;
         let rows: Vec<_> = records

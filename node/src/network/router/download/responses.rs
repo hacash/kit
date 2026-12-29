@@ -88,7 +88,9 @@ where
                     let target = dl.remote_height;
                     drop(inbound);
                     drop(dl);
-                    self.start_sync(source, target);
+                    if self.flush_download() {
+                        self.start_sync(source, target);
+                    }
                     return;
                 }
                 let Some(peer) = self.peers.get(&source) else {
@@ -119,6 +121,9 @@ where
             }
         }
         if dl.executing.is_none() && dl.applied.height >= dl.remote_height {
+            if !self.flush_download() {
+                return;
+            }
             if let Some(peer) = self.peers.get_mut(&source) {
                 peer.failures = 0;
                 peer.retry_at = None;
@@ -147,10 +152,18 @@ where
         let source = dl.source;
         dl.executing = None;
         if dl.abandoned || result.cancelled {
+            if self.flush_download() {
+                sync_log(format_args!(
+                    "[Sync] peer={source:?} ended: download cancelled"
+                ));
+            }
             return;
         }
         match result.outcome {
             Ok(Some(held)) => {
+                if !self.flush_download() {
+                    return;
+                }
                 let head = result.published.unwrap_or(result.applied);
                 let start = Instant::now();
                 let delay = Duration::from_secs(held.deferral.retry_at.saturating_sub(now()));
