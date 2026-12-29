@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{btree_map::Entry, BTreeMap, HashSet};
 use std::ops::Bound::{Excluded, Unbounded};
 use std::sync::{Mutex, MutexGuard};
 
@@ -32,6 +32,61 @@ struct Group<P: ProtocolTypes> {
     config: GroupConfig,
     entries: Vec<TxRefOf<P>>,
     bytes: usize,
+}
+
+impl<P: ProtocolTypes> Group<P> {
+    fn index_of(&self, tx: &TxRefOf<P>) -> usize {
+        let tx_id = tx.id();
+        let start = if self.config.ordering == TxOrdering::Fifo {
+            0
+        } else {
+            self.entries.partition_point(|other| {
+                rank::<P>(self.config.ordering, other, tx) == Ordering::Greater
+            })
+        };
+        start
+            + self.entries[start..]
+                .iter()
+                .position(|item| item.id() == tx_id)
+                .expect("indexed transaction")
+    }
+
+    fn insertion_index(&self, tx: &TxRefOf<P>) -> usize {
+        if self.config.ordering == TxOrdering::Fifo {
+            return self.entries.len();
+        }
+        // The group is descending. Insert after all equal bids to preserve arrival order.
+        self.entries.partition_point(|other| {
+            rank::<P>(self.config.ordering, tx, other) != Ordering::Greater
+        })
+    }
+
+    /// Plan tail evictions without changing either index on a capacity rejection.
+    fn fit(
+        &self,
+        tx: &TxRefOf<P>,
+        size: usize,
+        old_index: Option<usize>,
+    ) -> Option<(usize, usize)> {
+        let old_size = old_index.map_or(0, |i| self.entries[i].bytes().len());
+        let mut bytes = (self.bytes - old_size) as u128 + size as u128;
+        let mut count = self.entries.len() + usize::from(old_index.is_none());
+        let mut tails = self.entries.iter().enumerate().rev();
+        let mut evict = 0;
+        while count > self.config.max_transactions || bytes > self.config.max_bytes as u128 {
+            let (i, tail) = tails.next()?;
+            if Some(i) == old_index {
+                continue;
+            }
+            if rank::<P>(self.config.ordering, tx, tail) != Ordering::Greater {
+                return None;
+            }
+            count -= 1;
+            bytes -= tail.bytes().len() as u128;
+            evict += 1;
+        }
+        Some((evict, bytes as usize))
+    }
 }
 
 impl<P: ProtocolTypes> MemTxPool<P> {
@@ -78,28 +133,38 @@ impl<P: ProtocolTypes> MemTxPool<P> {
 
     fn remove_matching(
         &self,
-        hashes: impl IntoIterator<Item = (Hash, Option<Hash>)>,
+        ids: impl ExactSizeIterator<Item = (Hash, Option<Hash>)>,
     ) -> Ret<usize> {
         let mut state = self.lock()?;
+        let PoolState { groups, entries } = &mut *state;
+        // A short maintenance page is cheaper to remove directly than to
+        // hash every entry in a large group. Bound repeated vector shifts.
+        const DIRECT_REMOVAL_LIMIT: usize = 16;
+        let direct = ids.len() <= DIRECT_REMOVAL_LIMIT;
+        let mut pending = BTreeMap::<TxGroupId, HashSet<Hash>>::new();
         let mut removed = 0;
-        for (hash, expected) in hashes {
-            let Some((group_id, tx)) = state.entries.get(&hash) else {
+        for (tx_id, expected) in ids {
+            let Entry::Occupied(entry) = entries.entry(tx_id) else {
                 continue;
             };
-            if expected.is_some_and(|fee_hash| fee_hash != tx.hash_with_fee()) {
+            if expected.is_some_and(|hash| hash != entry.get().1.hash()) {
                 continue;
             }
-            let group_id = *group_id;
-            let group = state.groups.get_mut(&group_id).expect("configured group");
-            let index = group
-                .entries
-                .iter()
-                .position(|tx| tx.hash() == hash)
-                .expect("indexed transaction");
-            let tx = group.entries.remove(index);
+            // Remove from the ID index immediately so duplicates count only once.
+            let (id, tx) = entry.remove();
+            let group = groups.get_mut(&id).expect("configured group");
             group.bytes -= tx.bytes().len();
-            state.entries.remove(&hash);
+            if direct {
+                group.entries.remove(group.index_of(&tx));
+            } else {
+                pending.entry(id).or_default().insert(tx_id);
+            }
             removed += 1;
+        }
+        // Compact each affected priority list just once, retaining its order.
+        for (id, deleted) in pending {
+            let group = groups.get_mut(&id).expect("configured group");
+            group.entries.retain(|tx| !deleted.contains(&tx.id()));
         }
         Ok(removed)
     }
@@ -118,8 +183,8 @@ impl<P: ProtocolTypes> TxPool<P> for MemTxPool<P> {
         Ok(self.lock()?.entries.is_empty())
     }
 
-    fn get(&self, hash: &Hash) -> Ret<Option<TxRefOf<P>>> {
-        Ok(self.lock()?.entries.get(hash).map(|(_, tx)| tx.clone()))
+    fn get(&self, tx_id: &Hash) -> Ret<Option<TxRefOf<P>>> {
+        Ok(self.lock()?.entries.get(tx_id).map(|(_, tx)| tx.clone()))
     }
 
     fn first(&self, group: TxGroupId) -> Ret<Option<TxRefOf<P>>> {
@@ -132,6 +197,23 @@ impl<P: ProtocolTypes> TxPool<P> for MemTxPool<P> {
             .group(group)?
             .entries
             .iter()
+            .take(limit)
+            .cloned()
+            .collect())
+    }
+
+    fn candidates_matching(
+        &self,
+        group: TxGroupId,
+        limit: usize,
+        matches: &dyn Fn(&TxRefOf<P>) -> bool,
+    ) -> Ret<Vec<TxRefOf<P>>> {
+        Ok(self
+            .lock()?
+            .group(group)?
+            .entries
+            .iter()
+            .filter(|tx| matches(tx))
             .take(limit)
             .cloned()
             .collect())
@@ -150,10 +232,10 @@ impl<P: ProtocolTypes> TxPool<P> for MemTxPool<P> {
 
     fn insert(&self, group_id: TxGroupId, tx: TxRefOf<P>) -> Ret<StoreOutcome> {
         let size = tx.bytes().len();
-        let hash = tx.hash();
+        let tx_id = tx.id();
         let mut state = self.lock()?;
         let PoolState { groups, entries } = &mut *state;
-        let existing = entries.get(&hash);
+        let existing = entries.get(&tx_id);
         let replaced = existing.is_some();
         let group = groups
             .get_mut(&group_id)
@@ -165,7 +247,7 @@ impl<P: ProtocolTypes> TxPool<P> for MemTxPool<P> {
                     "transaction replacement changed groups",
                 ));
             }
-            if old.hash_with_fee() == tx.hash_with_fee() {
+            if old.hash() == tx.hash() {
                 return Ok(StoreOutcome::Duplicate);
             }
             if rank::<P>(group.config.ordering, &tx, old) != Ordering::Greater {
@@ -174,51 +256,21 @@ impl<P: ProtocolTypes> TxPool<P> for MemTxPool<P> {
                 ));
             }
         }
-        let old_index = existing.map(|_| {
-            group
-                .entries
-                .iter()
-                .position(|tx| tx.hash() == hash)
-                .expect("indexed transaction")
-        });
-        let old_size = existing.map_or(0, |(_, old)| old.bytes().len());
-        let mut count = group.entries.len() + usize::from(!replaced);
-        let mut bytes = (group.bytes - old_size) as u128 + size as u128;
-        let mut evict = 0;
-        for tail in group
-            .entries
-            .iter()
-            .rev()
-            .filter(|tail| tail.hash() != hash)
-        {
-            if count <= group.config.max_transactions && bytes <= group.config.max_bytes as u128 {
-                break;
-            }
-            if rank::<P>(group.config.ordering, &tx, tail) != Ordering::Greater {
-                return Ok(StoreOutcome::NotStored(PoolRejection::Capacity));
-            }
-            count -= 1;
-            bytes -= tail.bytes().len() as u128;
-            evict += 1;
-        }
-        if count > group.config.max_transactions || bytes > group.config.max_bytes as u128 {
+        let old_index = existing.map(|(_, old)| group.index_of(old));
+        let Some((evict, bytes)) = group.fit(&tx, size, old_index) else {
             return Ok(StoreOutcome::NotStored(PoolRejection::Capacity));
-        }
+        };
         if let Some(index) = old_index {
             group.entries.remove(index);
         }
         for _ in 0..evict {
             let tail = group.entries.pop().expect("calculated tail");
-            entries.remove(&tail.hash());
+            entries.remove(&tail.id());
         }
-        let index = group
-            .entries
-            .iter()
-            .position(|other| rank::<P>(group.config.ordering, &tx, other) == Ordering::Greater)
-            .unwrap_or(group.entries.len());
+        let index = group.insertion_index(&tx);
         group.entries.insert(index, tx.clone());
-        group.bytes = bytes as usize;
-        entries.insert(hash, (group_id, tx));
+        group.bytes = bytes;
+        entries.insert(tx_id, (group_id, tx));
         Ok(if replaced {
             StoreOutcome::Replaced
         } else {
@@ -226,16 +278,12 @@ impl<P: ProtocolTypes> TxPool<P> for MemTxPool<P> {
         })
     }
 
-    fn remove(&self, hashes: &[Hash]) -> Ret<usize> {
-        self.remove_matching(hashes.iter().map(|hash| (*hash, None)))
+    fn remove(&self, ids: &[Hash]) -> Ret<usize> {
+        self.remove_matching(ids.iter().map(|tx_id| (*tx_id, None)))
     }
 
     fn remove_if_current(&self, versions: &[(Hash, Hash)]) -> Ret<usize> {
-        self.remove_matching(
-            versions
-                .iter()
-                .map(|(hash, fee_hash)| (*hash, Some(*fee_hash))),
-        )
+        self.remove_matching(versions.iter().map(|(tx_id, hash)| (*tx_id, Some(*hash))))
     }
 }
 

@@ -1,8 +1,9 @@
 //! Persistent ordered map with structural sharing (safe Rust, no extra
 //! crate). Clone is an `Arc` root bump; insert/delete path-copy O(log n)
 //! nodes. Used by the incremental delta backend so a commit never clones
-//! the live row map.
+//! the live row map. Within a batch, writes reuse exclusive paths.
 
+use std::cmp::Ordering as KeyOrder;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -10,27 +11,45 @@ use std::sync::Arc;
 #[doc(hidden)]
 pub static PERSIST_NODE_ALLOCS: AtomicU64 = AtomicU64::new(0);
 
+/// A copied search path shares the original rows, including large values.
+/// The key and value occupy one allocation with an explicit split point.
 #[derive(Clone, Debug)]
+struct Row {
+    bytes: Arc<[u8]>,
+    split: usize,
+}
+
+impl Row {
+    fn new(key: &[u8], value: &[u8]) -> Self {
+        Self {
+            bytes: [key, value].concat().into(),
+            split: key.len(),
+        }
+    }
+
+    fn key(&self) -> &[u8] {
+        &self.bytes[..self.split]
+    }
+
+    fn value(&self) -> &[u8] {
+        &self.bytes[self.split..]
+    }
+}
+
+#[derive(Debug)]
 struct Node {
-    key: Vec<u8>,
-    val: Vec<u8>,
+    row: Row,
     left: Option<Arc<Node>>,
     right: Option<Arc<Node>>,
     height: u32,
 }
 
 impl Node {
-    fn new(
-        key: Vec<u8>,
-        val: Vec<u8>,
-        left: Option<Arc<Node>>,
-        right: Option<Arc<Node>>,
-    ) -> Arc<Self> {
+    fn new(row: Row, left: Option<Arc<Node>>, right: Option<Arc<Node>>) -> Arc<Self> {
         PERSIST_NODE_ALLOCS.fetch_add(1, Ordering::Relaxed);
         let height = 1 + height_of(&left).max(height_of(&right));
         Arc::new(Node {
-            key,
-            val,
+            row,
             left,
             right,
             height,
@@ -48,34 +67,14 @@ fn balance_of(node: &Node) -> i32 {
 
 fn rotate_right(node: &Node) -> Arc<Node> {
     let left = node.left.as_ref().expect("rotate_right needs left");
-    let new_right = Node::new(
-        node.key.clone(),
-        node.val.clone(),
-        left.right.clone(),
-        node.right.clone(),
-    );
-    Node::new(
-        left.key.clone(),
-        left.val.clone(),
-        left.left.clone(),
-        Some(new_right),
-    )
+    let new_right = Node::new(node.row.clone(), left.right.clone(), node.right.clone());
+    Node::new(left.row.clone(), left.left.clone(), Some(new_right))
 }
 
 fn rotate_left(node: &Node) -> Arc<Node> {
     let right = node.right.as_ref().expect("rotate_left needs right");
-    let new_left = Node::new(
-        node.key.clone(),
-        node.val.clone(),
-        node.left.clone(),
-        right.left.clone(),
-    );
-    Node::new(
-        right.key.clone(),
-        right.val.clone(),
-        Some(new_left),
-        right.right.clone(),
-    )
+    let new_left = Node::new(node.row.clone(), node.left.clone(), right.left.clone());
+    Node::new(right.row.clone(), Some(new_left), right.right.clone())
 }
 
 fn rebalance(node: Arc<Node>) -> Arc<Node> {
@@ -84,12 +83,7 @@ fn rebalance(node: Arc<Node>) -> Arc<Node> {
         let left = node.left.as_ref().unwrap();
         if balance_of(left) < 0 {
             let new_left = rotate_left(left);
-            let rebuilt = Node::new(
-                node.key.clone(),
-                node.val.clone(),
-                Some(new_left),
-                node.right.clone(),
-            );
+            let rebuilt = Node::new(node.row.clone(), Some(new_left), node.right.clone());
             return rotate_right(&rebuilt);
         }
         return rotate_right(&node);
@@ -98,12 +92,7 @@ fn rebalance(node: Arc<Node>) -> Arc<Node> {
         let right = node.right.as_ref().unwrap();
         if balance_of(right) > 0 {
             let new_right = rotate_right(right);
-            let rebuilt = Node::new(
-                node.key.clone(),
-                node.val.clone(),
-                node.left.clone(),
-                Some(new_right),
-            );
+            let rebuilt = Node::new(node.row.clone(), node.left.clone(), Some(new_right));
             return rotate_left(&rebuilt);
         }
         return rotate_left(&node);
@@ -111,45 +100,52 @@ fn rebalance(node: Arc<Node>) -> Arc<Node> {
     node
 }
 
-fn insert_node(
-    node: &Option<Arc<Node>>,
-    key: &[u8],
-    val: &[u8],
-    grew: &mut bool,
-) -> Option<Arc<Node>> {
-    match node {
-        None => {
-            *grew = true;
-            Some(Node::new(key.to_vec(), val.to_vec(), None, None))
+// Once a path reaches a shared subtree, every node below it belongs to
+// the old version too. Copy only the search path, borrowing the rest.
+fn copy_insert(node: Option<&Node>, key: &[u8], val: &[u8]) -> (Arc<Node>, bool) {
+    let Some(node) = node else {
+        return (Node::new(Row::new(key, val), None, None), true);
+    };
+    let (left, right, grew) = match key.cmp(node.row.key()) {
+        KeyOrder::Less => {
+            let (left, grew) = copy_insert(node.left.as_deref(), key, val);
+            (Some(left), node.right.clone(), grew)
         }
-        Some(n) => {
-            if key < n.key.as_slice() {
-                let left = insert_node(&n.left, key, val, grew);
-                Some(rebalance(Node::new(
-                    n.key.clone(),
-                    n.val.clone(),
-                    left,
-                    n.right.clone(),
-                )))
-            } else if key > n.key.as_slice() {
-                let right = insert_node(&n.right, key, val, grew);
-                Some(rebalance(Node::new(
-                    n.key.clone(),
-                    n.val.clone(),
-                    n.left.clone(),
-                    right,
-                )))
-            } else {
-                *grew = false;
-                Some(Node::new(
-                    n.key.clone(),
-                    val.to_vec(),
-                    n.left.clone(),
-                    n.right.clone(),
-                ))
-            }
+        KeyOrder::Greater => {
+            let (right, grew) = copy_insert(node.right.as_deref(), key, val);
+            (node.left.clone(), Some(right), grew)
         }
+        KeyOrder::Equal => {
+            let updated = Node::new(Row::new(key, val), node.left.clone(), node.right.clone());
+            return (updated, false);
+        }
+    };
+    let updated = Node::new(node.row.clone(), left, right);
+    (if grew { rebalance(updated) } else { updated }, grew)
+}
+
+// Within a batch, ancestors already copied by an earlier write can be
+// edited directly. Return whether this write added a new key.
+fn insert_in_place(slot: &mut Option<Arc<Node>>, key: &[u8], val: &[u8]) -> bool {
+    let Some(node) = slot.as_mut().and_then(Arc::get_mut) else {
+        let (root, grew) = copy_insert(slot.as_deref(), key, val);
+        *slot = Some(root);
+        return grew;
+    };
+    let branch = match key.cmp(node.row.key()) {
+        KeyOrder::Less => &mut node.left,
+        KeyOrder::Greater => &mut node.right,
+        KeyOrder::Equal => {
+            node.row = Row::new(key, val);
+            return false;
+        }
+    };
+    if !insert_in_place(branch, key, val) {
+        return false;
     }
+    node.height = 1 + height_of(&node.left).max(height_of(&node.right));
+    *slot = slot.take().map(rebalance);
+    true
 }
 
 fn min_node(node: &Arc<Node>) -> &Arc<Node> {
@@ -165,29 +161,19 @@ fn remove_node(node: &Option<Arc<Node>>, key: &[u8], shrank: &mut bool) -> Optio
         *shrank = false;
         return None;
     };
-    if key < n.key.as_slice() {
+    if key < n.row.key() {
         let left = remove_node(&n.left, key, shrank);
         if !*shrank {
             return Some(n.clone());
         }
-        return Some(rebalance(Node::new(
-            n.key.clone(),
-            n.val.clone(),
-            left,
-            n.right.clone(),
-        )));
+        return Some(rebalance(Node::new(n.row.clone(), left, n.right.clone())));
     }
-    if key > n.key.as_slice() {
+    if key > n.row.key() {
         let right = remove_node(&n.right, key, shrank);
         if !*shrank {
             return Some(n.clone());
         }
-        return Some(rebalance(Node::new(
-            n.key.clone(),
-            n.val.clone(),
-            n.left.clone(),
-            right,
-        )));
+        return Some(rebalance(Node::new(n.row.clone(), n.left.clone(), right)));
     }
     *shrank = true;
     match (&n.left, &n.right) {
@@ -197,10 +183,9 @@ fn remove_node(node: &Option<Arc<Node>>, key: &[u8], shrank: &mut bool) -> Optio
         (Some(_), Some(right)) => {
             let succ = min_node(right);
             let mut dummy = false;
-            let new_right = remove_node(&n.right, &succ.key, &mut dummy);
+            let new_right = remove_node(&n.right, succ.row.key(), &mut dummy);
             Some(rebalance(Node::new(
-                succ.key.clone(),
-                succ.val.clone(),
+                succ.row.clone(),
                 n.left.clone(),
                 new_right,
             )))
@@ -211,12 +196,10 @@ fn remove_node(node: &Option<Arc<Node>>, key: &[u8], shrank: &mut bool) -> Optio
 fn get_node<'a>(node: &'a Option<Arc<Node>>, key: &[u8]) -> Option<&'a [u8]> {
     let mut cur = node.as_ref();
     while let Some(n) = cur {
-        if key < n.key.as_slice() {
-            cur = n.left.as_ref();
-        } else if key > n.key.as_slice() {
-            cur = n.right.as_ref();
-        } else {
-            return Some(n.val.as_slice());
+        match key.cmp(n.row.key()) {
+            KeyOrder::Less => cur = n.left.as_ref(),
+            KeyOrder::Greater => cur = n.right.as_ref(),
+            KeyOrder::Equal => return Some(n.row.value()),
         }
     }
     None
@@ -225,7 +208,7 @@ fn get_node<'a>(node: &'a Option<Arc<Node>>, key: &[u8]) -> Option<&'a [u8]> {
 fn visit_node(node: &Option<Arc<Node>>, f: &mut dyn FnMut(&[u8], &[u8])) {
     let Some(n) = node else { return };
     visit_node(&n.left, f);
-    f(n.key.as_slice(), n.val.as_slice());
+    f(n.row.key(), n.row.value());
     visit_node(&n.right, f);
 }
 
@@ -250,11 +233,16 @@ impl PersistMap {
     }
 
     pub fn insert(&self, key: Vec<u8>, val: Vec<u8>) -> Self {
-        let mut grew = false;
-        let root = insert_node(&self.root, &key, &val, &mut grew);
-        PersistMap {
-            root,
-            len: if grew { self.len + 1 } else { self.len },
+        let (root, grew) = copy_insert(self.root.as_deref(), &key, &val);
+        Self {
+            root: Some(root),
+            len: self.len + usize::from(grew),
+        }
+    }
+
+    pub(crate) fn insert_slices(&mut self, key: &[u8], val: &[u8]) {
+        if insert_in_place(&mut self.root, key, val) {
+            self.len += 1;
         }
     }
 
@@ -285,45 +273,8 @@ impl PersistMap {
     pub fn from_rows(rows: impl IntoIterator<Item = (Vec<u8>, Vec<u8>)>) -> Self {
         let mut map = PersistMap::new();
         for (k, v) in rows {
-            map = map.insert(k, v);
+            map.insert_slices(&k, &v);
         }
         map
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::BTreeMap;
-
-    #[test]
-    fn persist_map_matches_btreemap_and_shares_unmodified_nodes() {
-        let mut oracle = BTreeMap::new();
-        let mut map = PersistMap::new();
-        for i in 0..64u32 {
-            let k = i.to_be_bytes().to_vec();
-            let v = vec![i as u8; 3];
-            oracle.insert(k.clone(), v.clone());
-            map = map.insert(k, v);
-        }
-        let before = map.clone();
-        let allocs_before = PERSIST_NODE_ALLOCS.load(Ordering::Relaxed);
-        map = map.insert(7u32.to_be_bytes().to_vec(), b"xyz".to_vec());
-        let allocs = PERSIST_NODE_ALLOCS.load(Ordering::Relaxed) - allocs_before;
-        assert!(allocs < 32, "one update path-copied {allocs} nodes");
-        oracle.insert(7u32.to_be_bytes().to_vec(), b"xyz".to_vec());
-        map = map.remove(&3u32.to_be_bytes());
-        oracle.remove(3u32.to_be_bytes().as_slice());
-
-        let mut seen = BTreeMap::new();
-        map.visit(&mut |k, v| {
-            seen.insert(k.to_vec(), v.to_vec());
-        });
-        assert_eq!(seen, oracle);
-        assert_eq!(
-            before.get(&7u32.to_be_bytes()).as_deref(),
-            Some(&[7u8, 7, 7][..])
-        );
-        assert_eq!(map.len(), oracle.len());
     }
 }

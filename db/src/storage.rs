@@ -63,7 +63,7 @@ impl StoragePlan {
 
     pub fn receipt_config(&self) -> Option<ReceiptConfig> {
         match self {
-            Self::Memory { receipts } | Self::Persistent { receipts, .. } => *receipts,
+            Self::Memory { receipts } | Self::Persistent { receipts, .. } => receipts.clone(),
         }
     }
 
@@ -87,16 +87,16 @@ impl StoragePlan {
 
     pub fn open(&self) -> Ret<Box<dyn BootStore>> {
         match self {
-            Self::Memory { receipts } => {
-                Ok(Box::new(MemoryStore(MemStorage::with_receipts(*receipts))))
-            }
+            Self::Memory { receipts } => Ok(Box::new(MemoryStore(MemStorage::with_receipts(
+                receipts.clone(),
+            )))),
             Self::Persistent {
                 data_dir,
                 backend,
                 small_machine,
                 sync,
                 receipts,
-            } => open_persistent(data_dir, *backend, *small_machine, *sync, *receipts),
+            } => open_persistent(data_dir, *backend, *small_machine, *sync, receipts.clone()),
         }
     }
 }

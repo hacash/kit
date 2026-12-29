@@ -1,7 +1,12 @@
-use super::*;
+use api_service::ChainQuery;
 use base::corestate::CoreStateRead;
-use chain::ChainReader;
-use field::Fold64;
+use chain::{ChainConfig, ChainReader};
+use field::{Address, Fold64};
+use serde_json::{json, Value};
+use server::http::{Output, Routes};
+use sys::{errf, Ret, ToHex};
+
+use crate::Query;
 
 fn asset(core: &CoreStateRead<'_>, serial: Fold64) -> Ret<Value> {
     let mut v = json!({"serial":serial.uint().to_string(),"metadata":false});
@@ -53,6 +58,7 @@ pub fn register<C: ChainConfig + 'static>(routes: &mut Routes, r: ChainReader<C>
             ))
         })
     });
+    let max = routes.response_limit();
     routes.register("/balance", false, move |params, _| {
         let p = Query(params);
         let unit = p.unit()?;
@@ -60,7 +66,7 @@ pub fn register<C: ChainConfig + 'static>(routes: &mut Routes, r: ChainReader<C>
             .required("address")?
             .split(',')
             .map(str::trim)
-            .map(Address::from_readable)
+            .map(|s| Address::from_readable(s, r.codec().address_policy().context()))
             .collect::<Ret<Vec<_>>>()?;
         if addresses.len() > 200 {
             return Err(errf!("at most 200 addresses"));
@@ -70,8 +76,11 @@ pub fn register<C: ChainConfig + 'static>(routes: &mut Routes, r: ChainReader<C>
         let metadata = p.include("asset_meta");
         let all = p.include("assets") || coins.contains('a');
         let serial = p.parse::<u64>("asset")?;
-        r.read_canonical(|head, state| {
+        // A ranking client must never combine balances from different generations.
+        // Read the stable bind and the state through the same pinned snapshot.
+        let render = |state: &dyn base::state::StateRead| -> Ret<Vec<Value>> {
             let core = CoreStateRead::wrap(state);
+            let mut metas = std::collections::HashMap::new();
             let mut list = Vec::new();
             for addr in &addresses {
                 let b = core.balance(addr)?.unwrap_or_default();
@@ -100,7 +109,13 @@ pub fn register<C: ChainConfig + 'static>(routes: &mut Routes, r: ChainReader<C>
                             continue;
                         }
                         let mut entry = if metadata {
-                            asset(&core, item.serial)?
+                            use std::collections::hash_map::Entry;
+                            match metas.entry(item.serial.uint()) {
+                                Entry::Vacant(slot) => {
+                                    slot.insert(asset(&core, item.serial)?).clone()
+                                }
+                                Entry::Occupied(slot) => slot.get().clone(),
+                            }
                         } else {
                             json!({"serial":item.serial.uint().to_string()})
                         };
@@ -111,9 +126,27 @@ pub fn register<C: ChainConfig + 'static>(routes: &mut Routes, r: ChainReader<C>
                 }
                 list.push(v);
             }
-            Ok(Output::Json(
-                json!({"height":head.tip().height,"list":list}),
-            ))
+            Ok(list)
+        };
+        if p.flag("confirm")? {
+            let blocks = r.stable_blocks()?;
+            let tip = blocks.tip();
+            let list = blocks.with_state(render)?;
+            return p.bounded(
+                Output::Json(json!({
+                    "height": tip.height, "hash": tip.block_hash.as_ref().to_hex(),
+                    "stable": true, "list": list
+                })),
+                max,
+            );
+        }
+        r.read_canonical(|head, state| {
+            let list = render(state)?;
+            let mut v = json!({"height":head.tip().height,"list":list});
+            if p.include("context") {
+                v["hash"] = json!(head.tip().block_hash.as_ref().to_hex());
+            }
+            p.bounded(Output::Json(v), max)
         })
     });
 }

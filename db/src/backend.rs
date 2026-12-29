@@ -1,7 +1,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use sys::{Error, Ret, errc};
+use sys::{errc, Error, Ret};
 
 /// Backend for both databases in the persistent layout.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

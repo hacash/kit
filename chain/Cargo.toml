@@ -9,13 +9,8 @@ default = []
 execute = ["dep:engine", "engine/execute"]
 
 [dependencies]
+chain-policy = { path = "../../protocol/policy" }
 engine = { path = "../engine", optional = true }
 sys = { path = "../../protocol/sys" }
 field = { path = "../../protocol/field" }
 base = { path = "../../protocol/base" }
-
-[dev-dependencies]
-db = { path = "../db", features = ["redb"] }
-action-derive = { path = "../../protocol/action-derive" }
-protocol = { path = "../../protocol/protocol" }
-vmwire = { path = "../../protocol/vmwire" }

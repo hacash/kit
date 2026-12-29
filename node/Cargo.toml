@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+chain-policy = { path = "../../protocol/policy" }
 sys = { path = "../../protocol/sys" }
 field = { path = "../../protocol/field" }
 base = { path = "../../protocol/base" }
@@ -14,10 +15,3 @@ txpool = { path = "../txpool" }
 default = []
 # Live Chain, networking, transaction pool, and block production.
 execute = ["chain/execute"]
-
-[dev-dependencies]
-engine = { path = "../engine" }
-action-derive = { path = "../../protocol/action-derive" }
-protocol = { path = "../../protocol/protocol" }
-vmwire = { path = "../../protocol/vmwire" }
-

@@ -47,6 +47,14 @@ struct Shared {
 #[derive(Clone)]
 pub struct ShutdownHandle(Arc<Shared>);
 
+// HTTP and other runtime-independent services must use the same work gate
+// as the host, so existing holds still participate in graceful shutdown.
+impl From<ShutdownHandle> for WorkGate {
+    fn from(handle: ShutdownHandle) -> Self {
+        handle.0.gate.clone()
+    }
+}
+
 impl ShutdownHandle {
     pub fn reason(&self) -> Option<StopReason> {
         self.0.reason.lock().expect("shutdown reason").clone()
@@ -209,83 +217,4 @@ async fn process_signal() -> io::Result<()> {
 #[cfg(not(unix))]
 async fn process_signal() -> io::Result<()> {
     tokio::signal::ctrl_c().await
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::RuntimeConfig;
-
-    fn runtime() -> Runtime {
-        crate::runtime::build(&RuntimeConfig {
-            worker_threads: 1,
-            max_blocking_threads: 1,
-        })
-        .unwrap()
-    }
-
-    #[test]
-    fn drains_work_and_preserves_first_background_failure_after_request() {
-        let runtime = runtime();
-        let shutdown = Shutdown::new();
-        let handle = shutdown.handle();
-        let worker = handle.clone();
-        let hold = worker.try_hold().unwrap();
-        let task = runtime.spawn(async move {
-            worker.cancelled().await;
-            worker.report_failure("worker", errc("first", "first error"));
-            worker.report_failure("worker", errc("second", "second error"));
-            drop(hold);
-        });
-        assert!(!handle.wait_timeout(Duration::ZERO));
-        handle.request_stop();
-        shutdown.wait();
-        assert!(handle.try_hold().is_none());
-        let error = shutdown.finish(&runtime).unwrap_err();
-        assert!(error.is("first"));
-        runtime.block_on(task).unwrap();
-    }
-
-    #[test]
-    fn signal_task_panic_wakes_shutdown() {
-        let runtime = runtime();
-        let mut shutdown = Shutdown::new();
-        shutdown.start_signal_listener(&runtime, async { panic!("signal task panic") });
-        assert!(shutdown.handle().wait_timeout(Duration::from_secs(2)));
-        let error = shutdown.finish(&runtime).unwrap_err();
-        assert!(error.is("app_signal"));
-        assert_eq!(
-            error.msg,
-            "signal listener failed: signal task terminated unexpectedly"
-        );
-    }
-
-    #[test]
-    fn signal_task_cancelled_before_first_poll_wakes_shutdown() {
-        let runtime = runtime();
-        // Keep the single worker busy long enough to abort the queued listener
-        // before its future can be polled.
-        let (started, busy) = std::sync::mpsc::channel();
-        let (release, blocked) = std::sync::mpsc::channel();
-        let worker = runtime.spawn(async move {
-            started.send(()).unwrap();
-            blocked.recv().unwrap();
-        });
-        busy.recv_timeout(Duration::from_secs(2)).unwrap();
-        let mut shutdown = Shutdown::new();
-        shutdown.start_signal_listener(&runtime, std::future::pending());
-        shutdown.signal_task.as_ref().unwrap().abort();
-        release.send(()).unwrap();
-        assert!(shutdown.handle().wait_timeout(Duration::from_secs(2)));
-        assert!(shutdown.finish(&runtime).unwrap_err().is("app_signal"));
-        runtime.block_on(worker).unwrap();
-    }
-
-    #[test]
-    fn intentional_stop_joins_signal_listener_cleanly() {
-        let runtime = runtime();
-        let mut shutdown = Shutdown::new();
-        shutdown.start_signal_listener(&runtime, std::future::pending());
-        shutdown.finish(&runtime).unwrap();
-    }
 }

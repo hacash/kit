@@ -131,7 +131,8 @@ pub fn fast_sync_with_progress<K: ExecutionConfig>(
                     break;
                 }
             }
-            if (i + 1) % options.checkpoint_every != 0 && i + 1 != n && !cursor.receipt_batch_full() {
+            if (i + 1) % options.checkpoint_every != 0 && i + 1 != n && !cursor.receipt_batch_full()
+            {
                 continue;
             }
             // Take available receipts without making the execution thread

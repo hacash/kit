@@ -1,11 +1,10 @@
 use chain::{ChainConfig, NetworkTx};
-use sys::{Ret, errc};
+use sys::{errc, Ret};
 
 use super::{ExtensionObject, NetworkPolicy, PeerCapabilities, SourceId};
 use crate::{
-    LocalChain,
     transactions::{NodeTransactions, SubmissionMode},
-    unix_now,
+    unix_now, LocalChain,
 };
 
 impl<C: ChainConfig + 'static, X: ExtensionObject> NetworkPolicy<LocalChain<C, X>>
@@ -33,8 +32,8 @@ impl<C: ChainConfig + 'static, X: ExtensionObject> NetworkPolicy<LocalChain<C, X
         if !capabilities.accepts_transactions {
             return Ok(None);
         }
-        Ok(self
-            .peer_ready_transaction()?
-            .map(|tx| self.chain().codec().bind_tx(tx)))
+        self.peer_ready_transaction()?
+            .map(|tx| self.chain().codec().bind_tx(tx))
+            .transpose()
     }
 }

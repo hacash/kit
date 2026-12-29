@@ -9,7 +9,7 @@ members = [
     "engine",
     "node",
     "net",
-    "server",
+    "api-service",
     "txpool",
 ]
 

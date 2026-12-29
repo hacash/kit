@@ -3,12 +3,14 @@ use std::sync::Mutex;
 
 use base::types::BlockHeader;
 use field::Hash;
-use sys::{Rerr, Ret, errc};
+use sys::{errc, Rerr, Ret};
 
 use crate::state::ParentBind;
 use crate::{codes, commit};
 
-use super::{BlockDB, DBRead, DBWrite, StateDB, uncertain};
+use super::{uncertain, BlockDB, DBRead, DBWrite, StateDB};
+
+pub(super) mod checked;
 
 const BLOCK: u8 = 1;
 const INDEX: u8 = 2;
@@ -55,14 +57,17 @@ impl KvBlockDB {
         }
         let read = self.db.snapshot()?;
         let old_tip = cursor(read.as_ref())?;
+        // Only the physical keys need ownership. The input and cursor bytes
+        // remain live until the backend has consumed the entire batch.
         let mut rows = Vec::new();
+        let tip_bytes;
         for (&hash, &(height, body)) in &unique {
             let key = block_key(&hash);
             if let Some(existing) = read.get(&key)? {
                 let old_height = header(&existing, codes::STORAGE_CORRUPT)?.height;
                 commit::check_body_conflict(Some((old_height, &existing)), height, body)?;
             } else {
-                rows.push((key, Some(body.to_vec())));
+                rows.push((key, Some(body)));
             }
         }
         if let Some((base, canonical, truncate)) = selection {
@@ -76,17 +81,19 @@ impl KvBlockDB {
                 ));
             }
             let mut previous = base;
-            for &(height, hash) in canonical {
+            for &(height, ref hash) in canonical {
                 if previous.height.checked_add(1) != Some(height) {
                     return Err(errc(
                         codes::COMMIT_REJECTED,
                         "noncontiguous canonical block path",
                     ));
                 }
-                let block_header = if let Some(&(_, body)) = unique.get(&hash) {
+                let block_header = if let Some(&(_, body)) = unique.get(hash) {
                     header(body, codes::COMMIT_REJECTED)?
+                } else if let Some(checked) = checked::take(self, hash) {
+                    checked
                 } else {
-                    let body = read.get(&block_key(&hash))?.ok_or_else(|| {
+                    let body = read.get(&block_key(hash))?.ok_or_else(|| {
                         errc(codes::COMMIT_REJECTED, "canonical block body is missing")
                     })?;
                     header(&body, codes::STORAGE_CORRUPT)?
@@ -98,18 +105,18 @@ impl KvBlockDB {
                     ));
                 }
                 let existing = indexed_hash(read.as_ref(), height)?;
-                if height <= old_tip && !truncate && existing != Some(hash) {
+                if height <= old_tip && !truncate && existing != Some(*hash) {
                     return Err(errc(
                         codes::STORAGE_CORRUPT,
                         "replayed block conflicts with canonical index",
                     ));
                 }
-                if existing != Some(hash) {
-                    rows.push((height_key(height), Some(hash.as_ref().to_vec())));
+                if existing != Some(*hash) {
+                    rows.push((height_key(height), Some(hash.as_ref())));
                 }
                 previous = ParentBind {
                     height,
-                    block_hash: hash,
+                    block_hash: *hash,
                 };
             }
             let tip = if truncate {
@@ -126,21 +133,19 @@ impl KvBlockDB {
                 }
             }
             if tip != old_tip {
-                rows.push((CURSOR.to_vec(), Some(tip.to_be_bytes().to_vec())));
+                tip_bytes = tip.to_be_bytes();
+                rows.push((CURSOR.to_vec(), Some(tip_bytes.as_slice())));
             }
         }
         if rows.is_empty() {
             return Ok(());
         }
         if read.get(CURSOR)?.is_none() && !rows.iter().any(|(key, _)| key.as_slice() == CURSOR) {
-            rows.push((CURSOR.to_vec(), Some(0u64.to_be_bytes().to_vec())));
+            rows.push((CURSOR.to_vec(), Some(&[0; 8])));
         }
         let writes: Vec<_> = rows
             .iter()
-            .map(|(key, value)| DBWrite {
-                key,
-                value: value.as_deref(),
-            })
+            .map(|(key, value)| DBWrite { key, value: *value })
             .collect();
         self.db
             .write_sync(&writes)
@@ -153,8 +158,9 @@ impl BlockDB for KvBlockDB {
         self.db
             .get(&block_key(hash))?
             .map(|body| {
-                let height = header(&body, codes::STORAGE_CORRUPT)?.height;
-                Ok((height, body))
+                let intro = header(&body, codes::STORAGE_CORRUPT)?;
+                checked::remember(self, *hash, intro);
+                Ok((intro.height, body))
             })
             .transpose()
     }

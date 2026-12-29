@@ -27,7 +27,6 @@ pub fn is_runtime_error(error: &sys::Error) -> bool {
             STATE_CORRUPT,
             COMMIT_BASE_STALE,
             COMMIT_STEP_MALFORMED,
-            BUDGET_INVARIANT,
             READ_PUBLICATION_FAILED,
             "chain_commit_mismatch",
             "chain_sync_stopped",

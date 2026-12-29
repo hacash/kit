@@ -5,12 +5,13 @@ use std::sync::Arc;
 use field::Hash;
 use sys::{errc, Rerr, Ret};
 
+use super::{DBWrite, ReceiptStore, StateDB};
 use crate::codes;
-use crate::receipts::{BlockReceipts, Event, EventData, ReceiptConfig, CONTRACT_LOG};
+use crate::receipts::{BlockReceipts, Event, ReceiptConfig, Selector};
 use crate::state::VersionStep;
 
-use super::{DBWrite, StateDB};
-
+const FORMAT: &[u8] = b"\0format";
+const VERSION: &[u8] = &[crate::receipts::FORMAT_VERSION];
 const PRUNED: &[u8] = b"\0pruned";
 const ROW: u8 = 1;
 const BOUNDS: &[u8] = b"\0bounds";
@@ -89,7 +90,7 @@ pub(crate) fn collect_receipts(
     let mut receipts = Vec::new();
     for (index, step) in steps.iter().enumerate() {
         let height = base + index as u64 + 1;
-        let expected = config.filter(|config| config.active(height));
+        let expected = config.as_ref().filter(|config| config.active(height));
         match (expected, step.receipts()) {
             (Some(config), Some(record))
                 if record.block_hash == step.block_hash() && record.features == config.features =>
@@ -108,24 +109,36 @@ pub(crate) fn collect_receipts(
     Ok(receipts)
 }
 
-/// Independent storage, injected by a host. Batch writes must be atomic.
-/// The prune floor distinguishes explicitly removed records from missing data.
-pub trait ReceiptStore: Send + Sync {
-    fn write_receipts(&self, records: &[(u64, Arc<BlockReceipts>)]) -> Rerr;
-    fn load_receipt(&self, height: u64) -> Ret<Option<Arc<BlockReceipts>>>;
-    fn pruned_before(&self) -> Ret<u64>;
-    fn prune_before(&self, before: u64) -> Rerr;
-    fn truncate_after(&self, height: u64) -> Rerr;
-}
-
 /// ReceiptStore using a dedicated, ordered key-value database.
 pub struct KvReceiptStore {
     db: Box<dyn StateDB>,
 }
 
 impl KvReceiptStore {
-    pub fn new(db: Box<dyn StateDB>) -> Self {
-        Self { db }
+    /// Never initialize, truncate, or prune a nonempty unversioned store.
+    /// The format marker is outside the row range and survives full pruning.
+    pub fn open(db: Box<dyn StateDB>) -> Ret<Self> {
+        let snapshot = db.snapshot()?;
+        match snapshot.get(FORMAT)? {
+            Some(version) if version == VERSION => (),
+            None if snapshot.get(BOUNDS)?.is_none() && snapshot.is_empty()? => {
+                drop(snapshot);
+                db.write_sync(&[DBWrite {
+                    key: FORMAT,
+                    value: Some(VERSION),
+                }])?;
+            }
+            _ => return Err(corrupt("unsupported receipt database format")),
+        }
+        Ok(Self { db })
+    }
+
+    /// Verify a previously initialized store before publishing a staged rebuild.
+    pub fn verify_format(db: &dyn StateDB) -> Rerr {
+        if db.get(FORMAT)?.as_deref() != Some(VERSION) {
+            return Err(corrupt("unsupported receipt database format"));
+        }
+        Ok(())
     }
 
     fn bounds(&self) -> Ret<Option<(u64, u64)>> {
@@ -165,8 +178,8 @@ impl ReceiptStore for KvReceiptStore {
         let rows: Vec<_> = records
             .iter()
             .filter(|(height, _)| *height >= floor)
-            .map(|(height, receipt)| (row_key(*height), receipt.encode()))
-            .collect();
+            .map(|(height, receipt)| Ok((row_key(*height), receipt.storage_bytes()?)))
+            .collect::<Ret<Vec<_>>>()?;
         let Some((first, _)) = rows.first() else {
             return Ok(());
         };
@@ -271,14 +284,19 @@ pub(crate) fn validate_receipt(record: Arc<BlockReceipts>, hash: &Hash) -> Ret<A
     Ok(record)
 }
 
-pub(crate) fn strip_contract_logs(
+pub(crate) fn strip_events(
     mut record: Arc<BlockReceipts>,
+    selector: Selector,
 ) -> Option<(Arc<BlockReceipts>, usize)> {
+    // Gas is transaction metadata, never a producer event.
+    if crate::receipts::GAS.contains(&selector) {
+        return None;
+    }
     let receipt = Arc::make_mut(&mut record);
-    let keep = |event: &Event| !matches!(&event.data, EventData::ContractLog(_));
+    let keep = |event: &Event| event.kind.selector() != selector;
     let mut removed = 0;
     for tx in &mut receipt.transactions {
-        if tx.logs().next().is_some() {
+        if tx.events.iter().any(|event| !keep(event)) {
             let events: Vec<_> = tx
                 .events
                 .iter()
@@ -292,9 +310,9 @@ pub(crate) fn strip_contract_logs(
     let before = receipt.block_events.len();
     receipt.block_events.retain(keep);
     removed += before - receipt.block_events.len();
-    if removed == 0 {
+    if removed == 0 && !receipt.features.contains(selector) {
         return None;
     }
-    receipt.features &= !CONTRACT_LOG;
+    receipt.features = receipt.features.without(selector);
     Some((record, removed))
 }

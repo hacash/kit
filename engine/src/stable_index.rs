@@ -42,6 +42,12 @@ pub(crate) fn height_key(height: u64) -> Vec<u8> {
     key
 }
 
+pub(crate) fn key_height(key: &[u8]) -> Option<u64> {
+    Some(u64::from_be_bytes(
+        key.strip_prefix(STABLE_HEIGHT)?.try_into().ok()?,
+    ))
+}
+
 pub(crate) fn decode_hash(bytes: &[u8]) -> Ret<Hash> {
     let array: [u8; 32] = bytes.try_into().map_err(|_| {
         errc(

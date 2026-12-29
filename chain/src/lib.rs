@@ -1,14 +1,21 @@
 #![forbid(unsafe_code)]
 
-//! Block validation, admission and fork choice over a versioned engine.
-//! Enable `execute` for the live Chain and its optimistic read handles.
+//! Validate blocks against one parent branch, attach candidates and publish a canonical checkpoint.
+//!
+//! Start with [`BlockValidator`] for deterministic rules and [`AdmissionHooks`]
+//! for local policy. With `execute`, `ChainConfig` selects both and the fork
+//! choice. The live `Chain` serializes writes. `ChainReader` pins a view for
+//! queries or trials and detects concurrent publication.
+//!
+//! Follow `Chain::submit_and_checkpoint` for a live block or
+//! `Chain::sync_blocks` for a stream of parent-ordered frames.
 
 pub mod codes;
 
 #[cfg(feature = "execute")]
-mod configured;
+mod chain;
 #[cfg(feature = "execute")]
-pub use configured::{
+pub use chain::{
     BlockPreparer, Branch, Candidate, Chain, ChainApi, ChainBlock, ChainBlockBody, ChainCodec,
     ChainConfig, ChainOptions, ChainReader, ChainTx, Finality, HeadTrial, HistoricalMode,
     HistoricalSync, NetworkBlock, NetworkTx, PendingTrial, PreparedBlock, RecoveryPhase,
@@ -16,11 +23,11 @@ pub use configured::{
 };
 
 #[cfg(feature = "execute")]
-mod configured_commit;
+mod checkpoint_commit;
 #[cfg(feature = "execute")]
 pub use ::engine::{state::ParentBind, TrialOutcome, TxOutcome};
 #[cfg(feature = "execute")]
-pub use configured_commit::{ChainCommit, CommitReceipt};
+pub use checkpoint_commit::{ChainCommit, CommitReceipt};
 #[cfg(feature = "execute")]
 pub mod fork_tree;
 #[cfg(feature = "execute")]

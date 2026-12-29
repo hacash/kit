@@ -3,9 +3,15 @@
 //! A rejected transaction fails the block. Every receipt in an accepted
 //! block describes a successful transaction.
 
+pub(crate) const FORMAT_VERSION: u8 = 3;
+
 pub use base::receipt::*;
-use base::tx_view::{ExecMode, LogEntry};
+use base::tx_view::ExecMode;
 use field::Hash;
+#[cfg(feature = "execute")]
+pub use protocol::receipt::{
+    EventData, TexValue, DEFAULT_FEATURES, FEE, GAS_FEE, REWARD, TEX, TRANSFER,
+};
 
 use crate::state::{SnapshotId, StateSnapshot, VersionStep};
 use std::sync::Arc;
@@ -16,15 +22,6 @@ pub struct TxReceipt {
     pub gas_used: i64,
     pub gas_charged: i64,
     pub events: Arc<[Event]>,
-}
-
-impl TxReceipt {
-    pub fn logs(&self) -> impl DoubleEndedIterator<Item = &LogEntry> {
-        self.events.iter().filter_map(|event| match &event.data {
-            EventData::ContractLog(log) => Some(log),
-            _ => None,
-        })
-    }
 }
 
 /// Pure product of `Engine::execute_block` (spec section 9.2). The step's
@@ -47,11 +44,11 @@ pub struct ExecuteProduct {
 }
 
 /// Optional receipt collection and retention settings.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReceiptConfig {
     pub open_height: u64,
     pub keep_blocks: u64,
-    pub features: u64,
+    pub features: Features,
 }
 
 impl ReceiptConfig {
@@ -63,7 +60,7 @@ impl ReceiptConfig {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlockReceipts {
     pub block_hash: Hash,
-    pub features: u64,
+    pub features: Features,
     pub transactions: Vec<TxReceipt>,
     pub block_events: Vec<Event>,
 }
@@ -71,9 +68,9 @@ pub struct BlockReceipts {
 impl BlockReceipts {
     /// Encoded size upper bound for queued fast replay batches.
     pub fn encoded_len_upper_bound(&self) -> usize {
-        let mut len = 1usize + 32 + 10 + 10;
+        let mut len = 1usize + 32 + 10 + 10 + self.features.selectors().len() * 6;
         for tx in &self.transactions {
-            if self.features & GAS != 0 {
+            if self.features.any(GAS) {
                 len = len.saturating_add(21);
             }
             len = len.saturating_add(events_size(&tx.events));
@@ -82,13 +79,12 @@ impl BlockReceipts {
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut bytes = vec![2];
+        let mut bytes = vec![FORMAT_VERSION];
         bytes.extend_from_slice(self.block_hash.as_ref());
-        put_var(&mut bytes, self.features);
+        self.features.encode(&mut bytes);
         put_var(&mut bytes, self.transactions.len() as u64);
-        let mut encoder = EventEncoder::default();
         for tx in &self.transactions {
-            if self.features & GAS != 0 {
+            if self.features.any(GAS) {
                 let used = tx.gas_used as u64;
                 let charged = tx.gas_charged as u64;
                 if charged != 0 && charged != used {
@@ -99,35 +95,48 @@ impl BlockReceipts {
                     put_var(&mut bytes, (used << 1) | u64::from(charged != 0));
                 }
             }
-            encoder.encode_events(&mut bytes, &tx.events);
+            encode_events(&mut bytes, &tx.events);
         }
-        encoder.encode_events(&mut bytes, &self.block_events);
+        encode_events(&mut bytes, &self.block_events);
         bytes
+    }
+
+    /// Never persist a record whose transaction metadata would be lost in V3.
+    pub(crate) fn storage_bytes(&self) -> sys::Ret<Vec<u8>> {
+        let gas = self.features.any(GAS);
+        if self.transactions.iter().any(|tx| {
+            tx.gas_charged < 0 || tx.gas_used < tx.gas_charged || (!gas && tx.gas_used != 0)
+        }) {
+            return Err(invalid_receipts());
+        }
+        Ok(self.encode())
     }
 
     pub fn decode(mut bytes: &[u8]) -> sys::Ret<Self> {
         let (prefix, tail) = bytes.split_at_checked(33).ok_or_else(invalid_receipts)?;
-        if prefix[0] != 2 {
-            return Err(invalid_receipts());
+        if prefix[0] != FORMAT_VERSION {
+            return Err(sys::errc(
+                crate::codes::STORAGE_CORRUPT,
+                "unsupported block receipt format",
+            ));
         }
         let block_hash = Hash::from(<[u8; 32]>::try_from(&prefix[1..]).unwrap());
         bytes = tail;
-        let features = get_var(&mut bytes)?;
+        let features = Features::decode(&mut bytes)?;
         let count = usize::try_from(get_var(&mut bytes)?).map_err(|_| invalid_receipts())?;
-        let min_size = if features & GAS != 0 { 2 } else { 1 };
+        let min_size = if features.any(GAS) { 2 } else { 1 };
         if count > bytes.len().saturating_sub(1) / min_size {
             return Err(invalid_receipts());
         }
-        let mut decoder = EventDecoder::default();
         let mut transactions = Vec::with_capacity(count);
         for _ in 0..count {
-            let (gas_used, gas_charged) = if features & GAS != 0 {
+            let (gas_used, gas_charged) = if features.any(GAS) {
                 let code = get_var(&mut bytes)?;
                 if code == 1 {
-                    let used = i64::try_from(get_var(&mut bytes)?)
-                        .map_err(|_| invalid_receipts())?;
-                    let charged = i64::try_from(get_var(&mut bytes)?)
-                        .map_err(|_| invalid_receipts())?;
+                    let used =
+                        i64::try_from(get_var(&mut bytes)?).map_err(|_| invalid_receipts())?;
+                    let charged =
+                        i64::try_from(get_var(&mut bytes)?).map_err(|_| invalid_receipts())?;
                     if charged == 0 || charged >= used {
                         return Err(invalid_receipts());
                     }
@@ -143,10 +152,10 @@ impl BlockReceipts {
             transactions.push(TxReceipt {
                 gas_used,
                 gas_charged,
-                events: decoder.decode_events(&mut bytes)?.into(),
+                events: decode_events(&mut bytes)?.into(),
             });
         }
-        let block_events = decoder.decode_events(&mut bytes)?;
+        let block_events = decode_events(&mut bytes)?;
         if !bytes.is_empty() {
             return Err(invalid_receipts());
         }

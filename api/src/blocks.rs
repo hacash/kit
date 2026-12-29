@@ -1,7 +1,14 @@
-use super::*;
-use base::{types::TxProtocol, BlockRefOf, ProtocolTypes};
-use base64::{engine::general_purpose::STANDARD, Engine};
-use chain::ChainReader;
+use api_service::ChainQuery;
+use base::types::TxProtocol;
+use base::{BlockRefOf, ProtocolTypes};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use chain::{ChainConfig, ChainReader};
+use serde_json::{json, Value};
+use server::http::{Output, Routes};
+use sys::{errf, Ret, ToHex};
+
+use crate::{read_history, Page, Query};
 
 fn summary<P: ProtocolTypes>(block: &BlockRefOf<P>, unit: &str) -> Ret<Value> {
     let b = block.block();
@@ -36,7 +43,7 @@ pub fn register<C: ChainConfig + 'static>(
             (None, height) => r.block(height)?,
             _ => return Err(errf!("specify hash or height")),
         }
-        .ok_or_else(|| errf!("block not found"))?;
+        .ok_or_else(|| sys::errc("not_found", "block not found"))?;
         let mut v = summary::<C::Engine>(&block, q.unit()?)?;
         let h = &block.block().header;
         v["version"] = json!(h.version);
@@ -44,13 +51,28 @@ pub fn register<C: ChainConfig + 'static>(
         v["nonce"] = json!(h.nonce);
         v["difficulty"] = json!(h.difficulty);
         v["size"] = json!(block.bytes().len());
-        if q.include("tx_hashes") {
-            v["tx_hashes"] = json!(block
+        if q.include("header") {
+            v["header"] = json!(h.encode_intro().as_slice().to_hex());
+        }
+        // The header commits to fee-inclusive hashes, including the prelude at index 0.
+        if let Some(index) = q.parse::<usize>("proof_index")? {
+            let leaves = block.block().tx_hashes();
+            let path = base::types::merkle::transaction_path(&leaves, index)
+                .ok_or_else(|| sys::errc("invalid_parameter", "proof_index out of range"))?;
+            v["tx_proof"] = json!({
+                "index": index,
+                "count": leaves.len(),
+                "hash": leaves[index].as_ref().to_hex(),
+                "siblings": path.iter().map(|h| h.as_ref().to_hex()).collect::<Vec<_>>(),
+            });
+        }
+        if q.include("tx_ids") {
+            v["tx_ids"] = json!(block
                 .block()
                 .txs
                 .iter()
                 .skip(1)
-                .map(|t| t.hash().as_ref().to_hex())
+                .map(|t| t.id().as_ref().to_hex())
                 .collect::<Vec<_>>());
         }
         Ok(Output::Json(v))
@@ -97,62 +119,76 @@ pub fn register<C: ChainConfig + 'static>(
                 read_history(&r, stable, |head, _| {
                     let height = head.latest;
                     let end = head.end.min(q.parse("end_height")?.unwrap_or(head.end));
-                    let mut cursor = q.parse("cursor")?.unwrap_or(if desc {
-                        end
-                    } else if binary {
-                        0
-                    } else {
-                        1
-                    });
-                    let mut data = Vec::new();
-                    let mut page = Page::new(height, size);
-                    let mut count = 0;
-                    if binary && !matches!(encoding, "raw" | "base64" | "hex") {
-                        return Err(errf!("invalid encoding"));
-                    }
-                    let valid = |h: u64| h <= end && (binary || h > 0);
-                    while valid(cursor) && count < limit {
-                        let b = head.block(cursor)?;
-                        let next = if desc { cursor - 1 } else { cursor + 1 };
-                        if binary {
-                            let raw = b.bytes();
-                            let len = data.len() + raw.len();
-                            let encoded = match encoding {
-                                "raw" => len,
-                                "hex" => len * 2,
-                                "base64" => len.div_ceil(3) * 4,
-                                _ => return Err(errf!("invalid encoding")),
-                            };
-                            if encoded > size {
-                                break;
-                            }
-                            data.extend_from_slice(raw.as_ref());
+                    let scan = |end: u64, budget: crate::PageBudget| {
+                        let mut cursor = q.parse("cursor")?.unwrap_or(if desc {
+                            end
+                        } else if binary {
+                            0
                         } else {
-                            let item = summary::<C::Engine>(&b, unit)?;
-                            if !page.push(item, json!(valid(next).then_some(next)))? {
-                                break;
-                            }
+                            1
+                        });
+                        let mut data = Vec::new();
+                        let mut page = Page::new(height, budget);
+                        let mut count = 0;
+                        if binary && !matches!(encoding, "raw" | "base64" | "hex") {
+                            return Err(errf!("invalid encoding"));
                         }
-                        count += 1;
-                        cursor = next;
-                    }
-                    if count == 0 && valid(cursor) {
-                        return Err(errf!("size too small for one block"));
-                    }
-                    let next = valid(cursor).then_some(cursor);
+                        let valid = |h: u64| h <= end && (binary || h > 0);
+                        while valid(cursor) && count < limit {
+                            let b = head.block(cursor)?;
+                            let next = if desc { cursor - 1 } else { cursor + 1 };
+                            if binary {
+                                let raw = b.bytes();
+                                let len = data.len() + raw.len();
+                                let encoded = match encoding {
+                                    "raw" => len,
+                                    "hex" => len * 2,
+                                    "base64" => len.div_ceil(3) * 4,
+                                    _ => return Err(errf!("invalid encoding")),
+                                };
+                                if encoded > size {
+                                    break;
+                                }
+                                data.extend_from_slice(raw.as_ref());
+                            } else {
+                                let item = summary::<C::Engine>(&b, unit)?;
+                                if !page.push(item, json!(valid(next).then_some(next)))? {
+                                    break;
+                                }
+                            }
+                            count += 1;
+                            cursor = next;
+                        }
+                        if count == 0 && valid(cursor) {
+                            return Err(errf!("size too small for one block"));
+                        }
+                        let next = valid(cursor).then_some(cursor);
+                        if binary {
+                            let bytes = match encoding {
+                                "hex" => data.to_hex().into_bytes(),
+                                "base64" => STANDARD.encode(data).into_bytes(),
+                                _ => data,
+                            };
+                            Ok(Output::Data {
+                                bytes,
+                                binary: encoding == "raw",
+                                next,
+                            })
+                        } else {
+                            page.finish()
+                        }
+                    };
                     if binary {
-                        let bytes = match encoding {
-                            "hex" => data.to_hex().into_bytes(),
-                            "base64" => STANDARD.encode(data).into_bytes(),
-                            _ => data,
-                        };
-                        Ok(Output::Data {
-                            bytes,
-                            binary: encoding == "raw",
-                            next,
-                        })
+                        scan(end, size.into())
                     } else {
-                        page.finish()
+                        head.paged(
+                            &q,
+                            "/block/list",
+                            end,
+                            crate::ReceiptCursor::None,
+                            size,
+                            scan,
+                        )
                     }
                 })
             },

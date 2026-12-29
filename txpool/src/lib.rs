@@ -1,5 +1,9 @@
 #![forbid(unsafe_code)]
 
+//! Store grouped pending transactions behind [`TxPool`].
+//! [`MemTxPool`] implements ordering, capacity and replacement. Node owns
+//! precheck, relay decisions and revalidation after a change of head.
+
 use base::{ProtocolTypes, TxRefOf};
 use field::Hash;
 use sys::Ret;
@@ -43,15 +47,29 @@ pub trait TxPool<P: ProtocolTypes>: Send + Sync {
     fn groups(&self) -> &[GroupConfig];
     fn count(&self, group: TxGroupId) -> Ret<usize>;
     fn is_empty(&self) -> Ret<bool>;
-    fn get(&self, hash: &Hash) -> Ret<Option<TxRefOf<P>>>;
+    fn get(&self, tx_id: &Hash) -> Ret<Option<TxRefOf<P>>>;
     fn first(&self, group: TxGroupId) -> Ret<Option<TxRefOf<P>>>;
     /// Return candidates in priority order, preserving arrival order on ties.
     fn candidates(&self, group: TxGroupId, limit: usize) -> Ret<Vec<TxRefOf<P>>>;
-    /// Page by bare hash, excluding the supplied cursor.
+    /// Select in priority order. The predicate must not reenter the pool.
+    fn candidates_matching(
+        &self,
+        group: TxGroupId,
+        limit: usize,
+        matches: &dyn Fn(&TxRefOf<P>) -> bool,
+    ) -> Ret<Vec<TxRefOf<P>>> {
+        Ok(self
+            .candidates(group, usize::MAX)?
+            .into_iter()
+            .filter(matches)
+            .take(limit)
+            .collect())
+    }
+    /// Page by transaction ID, excluding the supplied cursor.
     fn page(&self, after: Option<Hash>, limit: usize) -> Ret<Vec<TxRefOf<P>>>;
     /// A full FIFO group cannot evict an equally ranked older transaction.
     fn insert(&self, group: TxGroupId, tx: TxRefOf<P>) -> Ret<StoreOutcome>;
-    fn remove(&self, hashes: &[Hash]) -> Ret<usize>;
-    /// Remove only matching `(hash, hash_with_fee)` versions.
+    fn remove(&self, ids: &[Hash]) -> Ret<usize>;
+    /// Remove only matching `(id, hash)` versions.
     fn remove_if_current(&self, versions: &[(Hash, Hash)]) -> Ret<usize>;
 }

@@ -1,0 +1,202 @@
+//! Match replies to requests and pass only contiguous spans to the apply worker.
+
+use super::Received;
+use super::{
+    apply, now, sync_log, valid_blocks, ApplyResult, NetworkChain, NodeConfig, Router, SourceId,
+    Span, Sync, DEFERRED_POLL,
+};
+use crate::network::{Answer, BlockObject};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+impl<N: NodeConfig> Router<'_, N>
+where
+    N::Chain: NetworkChain,
+{
+    pub(in crate::network::router) fn receive_range(
+        &mut self,
+        source: SourceId,
+        requested_start: u64,
+        inbound: Received<N::Chain>,
+    ) {
+        let Some(Sync::Download(dl)) = self.sync.as_mut() else {
+            return;
+        };
+        if dl.source != source || dl.abandoned {
+            return;
+        }
+        let Some((span, _)) = dl.inflight.remove(&requested_start) else {
+            return;
+        };
+        let Answer::Range {
+            start,
+            max_blocks,
+            max_bytes,
+            remote_tip,
+            blocks,
+        } = inbound.response.answer.as_ref()
+        else {
+            self.protocol_violation(source);
+            return;
+        };
+        let end = valid_blocks(
+            *start,
+            *remote_tip,
+            blocks,
+            (span.end - span.start + 1) as usize,
+            dl.max_bytes as usize,
+        );
+        let Some(end) = end.filter(|_| {
+            *start == span.start
+                && u64::from(*max_blocks) == span.end - span.start + 1
+                && *max_bytes == dl.max_bytes
+        }) else {
+            self.protocol_violation(source);
+            return;
+        };
+        if let Some(peer) = self.peers.get_mut(&source) {
+            peer.remote = peer.remote.map(|height| height.max(*remote_tip));
+        }
+        dl.remote_height = dl.remote_height.max(self.node.download_target(*remote_tip));
+        dl.last_progress = Instant::now();
+        dl.ready.insert(*start, (end, inbound));
+        self.drive_download();
+    }
+
+    pub(in crate::network::router) fn drive_download(&mut self) {
+        let Some(Sync::Download(mut dl)) = self.sync.take() else {
+            return;
+        };
+        let source = dl.source;
+        if dl.abandoned {
+            self.sync = Some(Sync::Download(dl));
+            return;
+        }
+        if dl.executing.is_none() {
+            if let Some((end, inbound)) = dl
+                .applied
+                .height
+                .checked_add(1)
+                .and_then(|next| dl.ready.remove(&next))
+            {
+                let Answer::Range { blocks, .. } = inbound.response.answer.as_ref() else {
+                    unreachable!()
+                };
+                if blocks[0].parent_hash() != dl.applied.block_hash {
+                    // Individually valid batches can straddle a reorg. Drop
+                    // the old window before the next poll chooses an ancestor.
+                    let target = dl.remote_height;
+                    drop(inbound);
+                    drop(dl);
+                    self.start_sync(source, target);
+                    return;
+                }
+                let Some(peer) = self.peers.get(&source) else {
+                    self.sync = Some(Sync::Download(dl));
+                    self.end_sync(source, "peer disappeared before execution", false);
+                    return;
+                };
+                let span = Span {
+                    start: dl.applied.height + 1,
+                    end,
+                };
+                let job = apply::Job {
+                    source,
+                    active: Arc::clone(&peer.active),
+                    cancel: Arc::clone(&dl.cancel),
+                    parent: dl.applied,
+                    target: dl.remote_height,
+                    inbound,
+                };
+                if self.send_apply.try_send(job).is_err() {
+                    self.node.report_failure(sys::errc(
+                        "node_sync_worker",
+                        "synchronization apply worker unavailable",
+                    ));
+                    return;
+                }
+                dl.executing = Some(span);
+            }
+        }
+        if dl.executing.is_none() && dl.applied.height >= dl.remote_height {
+            if let Some(peer) = self.peers.get_mut(&source) {
+                peer.failures = 0;
+                peer.retry_at = None;
+            }
+            sync_log(format_args!(
+                "[Sync] peer={source:?} completed target={}",
+                dl.applied.height
+            ));
+            return;
+        }
+        let ok = self.refill(&mut dl);
+        self.sync = Some(Sync::Download(dl));
+        if !ok {
+            self.end_sync(source, "failed to request a download range", true);
+        }
+    }
+
+    pub(in crate::network::router) fn applied(&mut self, result: ApplyResult) {
+        let Some(Sync::Download(mut dl)) = self.sync.take() else {
+            return;
+        };
+        if dl.source != result.source || dl.applied != result.parent || dl.executing.is_none() {
+            self.sync = Some(Sync::Download(dl));
+            return;
+        }
+        let source = dl.source;
+        dl.executing = None;
+        if dl.abandoned || result.cancelled {
+            return;
+        }
+        match result.outcome {
+            Ok(Some(held)) => {
+                let head = result.published.unwrap_or(result.applied);
+                let start = Instant::now();
+                let delay = Duration::from_secs(held.deferral.retry_at.saturating_sub(now()));
+                let check = start + DEFERRED_POLL;
+                let retry = start.checked_add(delay).unwrap_or(check).max(check);
+                self.held = Some((source, head, check, retry));
+                sync_log(format_args!(
+                    "[Sync] peer={source:?} held block {} {:?}: {}",
+                    held.block.height, held.block.block_hash, held.deferral.reason
+                ));
+                return;
+            }
+            Err(error) => {
+                self.sync = Some(Sync::Download(dl));
+                self.end_sync(
+                    source,
+                    &format!(
+                        "apply failed after {} {:?}, published={:?}: {error}",
+                        result.applied.height, result.applied.block_hash, result.published
+                    ),
+                    true,
+                );
+                return;
+            }
+            Ok(None) => {
+                if let Some(peer) = self.peers.get_mut(&source) {
+                    peer.failures = 0;
+                    peer.retry_at = None;
+                }
+                dl.applied = result.applied;
+                if dl.applied.height >= dl.remote_height
+                    && result
+                        .published
+                        .is_some_and(|head| head.height < dl.remote_height)
+                {
+                    self.sync = Some(Sync::Download(dl));
+                    self.end_sync(source, "downloaded chain did not become canonical", true);
+                    return;
+                }
+                dl.last_progress = Instant::now();
+            }
+        }
+        self.sync = Some(Sync::Download(dl));
+        self.drain_deferred();
+        if matches!(self.sync, Some(Sync::Download(_))) {
+            self.drive_download();
+        }
+    }
+}

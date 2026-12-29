@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 
-//! Storage selection and persistent split-storage backends.
+//! Choose storage at startup through [`StoragePlan`].
+//! Persistent backends implement the ordered key-value contracts in [`sys::kv`].
+//! The versioned layout keeps the block archive across state rebuilds.
+//! Use `with_existing_state` for read-only inspection of an existing directory.
 
 use std::path::{Component, Path};
 use std::sync::Arc;

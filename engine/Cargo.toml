@@ -11,12 +11,8 @@ default = []
 execute = ["dep:protocol", "protocol/execute"]
 
 [dependencies]
+chain-policy = { path = "../../protocol/policy" }
 sys = { path = "../../protocol/sys" }
 field = { path = "../../protocol/field" }
-vmwire = { path = "../../protocol/vmwire" }
 base = { path = "../../protocol/base" }
-protocol = { path = "../../protocol/protocol", optional = true }
-
-[dev-dependencies]
-db = { path = "../db", features = ["redb"] }
-base = { path = "../../protocol/base", features = ["test-context"] }
+protocol = { default-features = false, path = "../../protocol/protocol", optional = true }

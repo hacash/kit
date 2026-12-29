@@ -1,6 +1,7 @@
 //! Local one-way snapshot stream. No client-selected keys, paths or write operations.
 use crate::StoredState;
-use engine::{state::StateSnapshot, storage::DBRead};
+use engine::state::StateSnapshot;
+use rustix::event::{poll, PollFd, PollFlags};
 use std::{
     collections::BTreeMap,
     fs,
@@ -15,16 +16,21 @@ use std::{
         Arc, Mutex,
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
+use sys::kv::DBRead;
 use sys::{errf, Rerr, Ret};
 
+mod fields;
+
+use fields::{field, read_field, read_field_into, NONE};
+
 const MAGIC: &[u8; 4] = b"HCS1";
-const NONE: u32 = u32::MAX;
 
 pub struct SnapshotService {
     path: PathBuf,
     stop: Arc<AtomicBool>,
+    wake: Option<UnixStream>,
     task: Option<JoinHandle<()>>,
 }
 fn io_error(e: io::Error) -> sys::Error {
@@ -35,6 +41,42 @@ fn socket_path(dir: &Path) -> PathBuf {
     let mut name = dir.as_os_str().to_owned();
     name.push(".snapshot.sock");
     name.into()
+}
+
+// Sample on the serial export thread only, after the callback releases its
+// snapshot. Compaction can remove files while the directory is being sampled.
+fn allocated_bytes(dir: &Path) -> io::Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut total = 0u64;
+    for entry in fs::read_dir(dir)? {
+        match entry?.metadata() {
+            Ok(m) if m.is_file() => total = total.saturating_add(m.blocks().saturating_mul(512)),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(total)
+}
+
+// A separate shutdown socket can interrupt poll even if the listener's
+// pathname has been removed or its connection queue is full.
+fn wait_for_client(socket: &UnixListener, shutdown: Option<&UnixStream>) -> bool {
+    if let Some(shutdown) = shutdown {
+        let mut fds = [
+            PollFd::new(socket, PollFlags::IN),
+            PollFd::new(shutdown, PollFlags::IN),
+        ];
+        match poll(&mut fds, None) {
+            Ok(_) => return fds[1].revents().is_empty(),
+            Err(rustix::io::Errno::INTR) => return true,
+            Err(_) => {}
+        }
+    }
+    // Preserve timed retries if the socket pair or poll is unavailable.
+    thread::park_timeout(Duration::from_millis(250));
+    true
 }
 
 impl SnapshotService {
@@ -51,7 +93,9 @@ impl SnapshotService {
             fs::remove_file(&path).map_err(io_error)?;
         }
         let socket = UnixListener::bind(&path).map_err(io_error)?;
+        let (wake, signal) = UnixStream::pair().ok().unzip();
         let mut service = Self {
+            wake,
             path,
             stop: Arc::new(AtomicBool::new(false)),
             task: None,
@@ -59,6 +103,7 @@ impl SnapshotService {
         fs::set_permissions(&service.path, fs::Permissions::from_mode(0o600)).map_err(io_error)?;
         socket.set_nonblocking(true).map_err(io_error)?;
         let stop = service.stop.clone();
+        let state_dir = dir.to_owned();
         service.task = Some(
             thread::Builder::new()
                 .name("snapshot".into())
@@ -66,17 +111,32 @@ impl SnapshotService {
                     while !stop.load(Relaxed) {
                         match socket.accept() {
                             Ok((stream, _)) => {
+                                let started = Instant::now();
                                 let result = stream
                                     .set_write_timeout(Some(Duration::from_secs(10)))
                                     .map_err(io_error)
                                     .and_then(|_| export(&stream, &stop));
+                                let elapsed = started.elapsed();
+                                if elapsed >= crate::persistent::LONG_HOLD {
+                                    let size = allocated_bytes(&state_dir)
+                                        .map(|n| n.to_string())
+                                        .unwrap_or_else(|_| "unknown".into());
+                                    sys::notice!(
+                                        "[Snapshot] export_ms={} allocated_bytes={} success={}",
+                                        elapsed.as_millis(),
+                                        size,
+                                        result.is_ok()
+                                    );
+                                }
                                 if let Err(e) = result {
                                     sys::notice!("[Snapshot] {e}");
                                 }
                             }
                             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                                thread::park_timeout(Duration::from_millis(250))
+                                if !wait_for_client(&socket, signal.as_ref()) {
+                                    break;
+                                }
                             }
                             Err(e) => {
                                 sys::notice!("[Snapshot] {e}");
@@ -93,21 +153,15 @@ impl SnapshotService {
 impl Drop for SnapshotService {
     fn drop(&mut self) {
         self.stop.store(true, Relaxed);
+        if let Some(wake) = self.wake.take() {
+            let _ = wake.shutdown(std::net::Shutdown::Both);
+        }
         if let Some(task) = self.task.take() {
             task.thread().unpark();
             let _ = task.join();
         }
         let _ = fs::remove_file(&self.path);
     }
-}
-
-fn field(out: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
-    let len = u32::try_from(bytes.len())
-        .ok()
-        .filter(|n| *n != NONE)
-        .ok_or(io::ErrorKind::InvalidData)?;
-    out.write_all(&len.to_be_bytes())?;
-    out.write_all(bytes)
 }
 
 pub fn send(
@@ -157,24 +211,6 @@ struct Reader {
     stream: Mutex<BufReader<UnixStream>>,
 }
 
-fn read_field(input: &mut impl Read) -> Ret<Option<Vec<u8>>> {
-    let mut size = [0; 4];
-    input.read_exact(&mut size).map_err(io_error)?;
-    let n = u32::from_be_bytes(size);
-    if n == NONE {
-        return Ok(None);
-    }
-    let mut bytes = Vec::new();
-    if input
-        .take(n.into())
-        .read_to_end(&mut bytes)
-        .map_err(io_error)?
-        != n as usize
-    {
-        return Err(errf!("truncated snapshot"));
-    }
-    Ok(Some(bytes))
-}
 impl DBRead for Reader {
     fn get(&self, key: &[u8]) -> Ret<Option<Vec<u8>>> {
         self.header
@@ -193,18 +229,25 @@ impl DBRead for Reader {
             .stream
             .lock()
             .map_err(|_| errf!("snapshot interrupted"))?;
-        while let Some(key) = read_field(&mut *stream)? {
-            let value = read_field(&mut *stream)?.ok_or_else(|| errf!("missing state value"))?;
+        let mut key_buf = Vec::new();
+        let mut value_buf = Vec::new();
+        while let Some(key) = read_field_into(&mut *stream, &mut key_buf)? {
+            let value = read_field_into(&mut *stream, &mut value_buf)?
+                .ok_or_else(|| errf!("missing state value"))?;
             if !key.starts_with(prefix) {
                 return Err(errf!("invalid state prefix"));
             }
-            visit(&key, &value)?;
+            visit(key, value)?;
         }
         Ok(())
     }
 }
 
-pub(crate) fn inspect<T>(dir: &Path, inspect: impl FnOnce(&StoredState<'_>) -> Ret<T>) -> Ret<T> {
+pub(crate) fn inspect<T>(
+    dir: &Path,
+    ctx: chain_policy::DecodeContext,
+    inspect: impl FnOnce(&StoredState<'_>) -> Ret<T>,
+) -> Ret<T> {
     let socket = UnixStream::connect(socket_path(dir)).map_err(io_error)?;
     socket
         .set_read_timeout(Some(Duration::from_secs(30)))
@@ -223,5 +266,5 @@ pub(crate) fn inspect<T>(dir: &Path, inspect: impl FnOnce(&StoredState<'_>) -> R
         header,
         stream: Mutex::new(input),
     };
-    inspect(&StoredState::read(&reader)?)
+    inspect(&StoredState::read(&reader, ctx)?)
 }

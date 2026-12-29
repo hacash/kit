@@ -1,11 +1,11 @@
-//! Native C++ LevelDB backend for the engine's ordered key-value stores.
+//! Native C++ LevelDB backend for ordered key-value storage.
 
 #![cfg(feature = "native")]
 
 use std::path::Path;
 use std::sync::Arc;
 
-use engine::storage::{DBRead, DBWrite, StateDB};
+use sys::kv::{DBRead, DBWrite, StateDB};
 use sys::{Rerr, Ret};
 
 mod native;
@@ -39,6 +39,11 @@ impl LevelDB {
 impl StateDB for LevelDB {
     fn snapshot(&self) -> Ret<Arc<dyn DBRead>> {
         Ok(Arc::new(native::Snapshot::new(self.database.clone())?))
+    }
+
+    fn get(&self, key: &[u8]) -> Ret<Option<Vec<u8>>> {
+        // A one-shot read needs the same pinned snapshot, but no shared owner.
+        native::Snapshot::new(self.database.clone())?.get(key)
     }
 
     fn write_sync(&self, writes: &[DBWrite<'_>]) -> Rerr {

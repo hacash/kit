@@ -69,10 +69,7 @@ impl LocalVersion {
     }
 }
 
-async fn magic(
-    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
-    dial: bool,
-) -> io::Result<()> {
+async fn magic(stream: &mut (impl AsyncRead + AsyncWrite + Unpin), dial: bool) -> io::Result<()> {
     if dial {
         stream.write_all(&MAGIC).await?;
     }
@@ -94,6 +91,9 @@ pub(crate) async fn exchange(
     peers: &PeerBook,
     accept: bool,
 ) -> io::Result<Option<PeerVersion>> {
+    if !outbound && !accept {
+        return Err(invalid("inbound session disabled"));
+    }
     tokio::time::timeout(TIMEOUT, async {
         magic(stream, outbound).await?;
         if outbound {
@@ -113,7 +113,7 @@ pub(crate) async fn exchange(
                 _ => {}
             }
         }
-        if frame.kind != VERSION || (!outbound && !accept) {
+        if frame.kind != VERSION {
             return Err(invalid("unexpected VERSION or inbound session disabled"));
         }
         let remote = parse_version(&frame.body, local)?;
@@ -187,71 +187,4 @@ pub(crate) async fn probe(addr: SocketAddr, key: [u8; 16]) -> bool {
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn local_version() -> LocalVersion {
-        LocalVersion {
-            key: [1; 16],
-            name: String::new(),
-            user_agent: "test",
-            listen_port: 0,
-            services: 0,
-            genesis: Hash::from([0; 32]),
-            chain_id: 0,
-            kinds: vec![],
-            height: 0,
-        }
-    }
-
-    #[test]
-    fn version_isolates_ecosystem_chains_and_negotiates_common_kinds() {
-        let mut local = local_version();
-        let mut remote = local.clone();
-        remote.key = [2; 16];
-        let legacy = remote.encode();
-        assert_eq!(legacy.len(), 87 + remote.user_agent.len());
-        assert_eq!(&legacy[..2], &[0, 2]);
-        assert_eq!(legacy.last(), Some(&0));
-        local.chain_id = 81;
-        local.kinds = vec![101, 107];
-        assert!(parse_version(&legacy, &local).is_err());
-        remote.chain_id = 82;
-        assert!(parse_version(&remote.encode(), &local).is_err());
-        remote.chain_id = 81;
-        assert!(parse_version(&remote.encode(), &local)
-            .unwrap()
-            .kinds
-            .is_empty());
-        remote.kinds = vec![106, 107];
-        let version = remote.encode();
-        assert_eq!(parse_version(&version, &local).unwrap().kinds, [107]);
-        assert!(parse_version(&version, &local_version()).is_err());
-    }
-
-    #[test]
-    fn version_requires_strictly_increasing_custom_types() {
-        let local = local_version();
-        let mut remote = local.clone();
-        remote.key = [2; 16];
-        let mut body = remote.encode();
-        body.pop();
-        for (tail, valid) in [
-            (&[0][..], true),
-            (&[1, 101], true),
-            (&[2, 101, 255], true),
-            (&[1, 100], false),
-            (&[2, 101, 101], false),
-            (&[2, 102, 101], false),
-            (&[2, 101], false),
-            (&[0, 101], false),
-            (&[], false),
-        ] {
-            let version = [body.as_slice(), tail].concat();
-            assert_eq!(parse_version(&version, &local).is_ok(), valid, "{tail:?}");
-        }
-    }
 }

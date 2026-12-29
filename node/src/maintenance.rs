@@ -1,13 +1,13 @@
 //! Background retry of deferred blocks.
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use chain::ChainConfig;
-use sys::{Rerr, Ret, errc};
+use sys::{errc, Rerr, Ret};
 
 use crate::network::ExtensionObject;
 use crate::{LocalChain, Node, NodeConfig};

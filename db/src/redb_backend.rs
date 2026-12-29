@@ -2,10 +2,10 @@ use std::fmt::Display;
 use std::path::Path;
 use std::sync::Arc;
 
-use engine::storage::{DBRead, DBWrite, StateDB};
 use redb::{
     Database, Durability, ReadOnlyTable, ReadableDatabase, ReadableTableMetadata, TableDefinition,
 };
+use sys::kv::{codes, DBRead, DBWrite, StateDB};
 use sys::{errc, Error, Rerr, Ret};
 
 const KV: TableDefinition<&[u8], &[u8]> = TableDefinition::new("kv");
@@ -164,7 +164,7 @@ impl DBRead for RedbRead {
 fn read_error(error: impl Into<redb::Error>) -> Error {
     let error = error.into();
     let code = if matches!(&error, redb::Error::Corrupted(_)) {
-        engine::codes::STORAGE_CORRUPT
+        codes::STORAGE_CORRUPT
     } else {
         sys::codes::STORAGE_READ_FAILED
     };
@@ -172,8 +172,5 @@ fn read_error(error: impl Into<redb::Error>) -> Error {
 }
 
 fn write_error(error: impl Display) -> Error {
-    errc(
-        engine::codes::COMMIT_UNCERTAIN,
-        format!("redb write: {error}"),
-    )
+    errc(codes::COMMIT_UNCERTAIN, format!("redb write: {error}"))
 }

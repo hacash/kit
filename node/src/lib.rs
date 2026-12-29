@@ -1,11 +1,17 @@
 #![forbid(unsafe_code)]
 
-//! The configured Node and its network, production, and transaction services.
+//! Run transaction admission, production and network services over a Chain.
+//!
+//! With `execute`, `NodeConfig` declares the expected chain identity.
+//! `LocalChain` provides read handles and serializes access to the writer.
+//! `Node::open_with_pool` wires pool maintenance to head changes.
+//! The optional `network` module receives typed messages through an inbox.
+//! The TCP implementation lives in the separate `hacash-net` crate.
 
 #[cfg(feature = "execute")]
-mod configured;
+mod node;
 #[cfg(feature = "execute")]
-pub use configured::{LocalChain, Node, NodeConfig, NodeStatus, SyncStatus, is_runtime_error};
+pub use node::{is_runtime_error, LocalChain, Node, NodeConfig, NodeStatus, SyncStatus};
 #[cfg(feature = "execute")]
 mod head;
 #[cfg(feature = "execute")]

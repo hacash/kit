@@ -17,23 +17,15 @@ use std::sync::Arc;
 use sys::{errc, Ret};
 
 use crate::codes;
+use crate::persist_map::PersistMap;
 use crate::state::{Checkpoint, FrozenDelta, ParentBind, SnapshotId, StateSnapshot};
 use crate::storage::SharedStorageBatch;
 
-/// Diagnostics counter (commit-complexity regression guard, E-T1
-/// follow-up): number of FULL base-state clones performed by
-/// `prepare_commit`. This is exactly one per
-/// step-carrying commit_batch, independent of the step count — the
-/// regression test asserts the counter delta, not wall time (a timing
-/// bound would be brittle in debug builds / on loaded machines).
-/// `#[doc(hidden)]`: diagnostics surface, not part of the engine's
-/// conceptual API. One relaxed atomic add per commit: negligible.
+/// Counts base root clones for batches with state steps. Each is O(1).
 #[doc(hidden)]
 pub static COMMIT_BASE_STATE_CLONES: AtomicU64 = AtomicU64::new(0);
 
-/// Everything a backend needs to publish the next generation. `state` and
-/// `meta` are full row maps of the NEW generation (old generation maps are
-/// never touched).
+/// Validated state root and checkpoint for the next generation.
 pub(crate) struct PreparedCommit {
     /// Id of the new durable snapshot (last step child, unchanged for
     /// metadata-only batches).
@@ -42,10 +34,7 @@ pub(crate) struct PreparedCommit {
     pub bind: ParentBind,
     /// Durable checkpoint record of the new generation.
     pub checkpoint: Checkpoint,
-    /// Full live state of the new generation.
-    pub state: BTreeMap<Vec<u8>, Vec<u8>>,
-    /// Full live metadata of the new generation.
-    pub meta: BTreeMap<Vec<u8>, Vec<u8>>,
+    pub state: PersistMap,
     /// Marker published with this generation.
     pub marker: Option<crate::storage::CommitMeta>,
 }
@@ -57,8 +46,7 @@ pub(crate) fn prepare_commit(
     base_id: SnapshotId,
     base_bind: ParentBind,
     base_generation: u64,
-    base_state: &BTreeMap<Vec<u8>, Vec<u8>>,
-    base_meta: &BTreeMap<Vec<u8>, Vec<u8>>,
+    base_state: &PersistMap,
     base: &dyn StateSnapshot,
     batch: &SharedStorageBatch,
 ) -> Ret<PreparedCommit> {
@@ -74,7 +62,12 @@ pub(crate) fn prepare_commit(
     }
     let mut state = base_state.clone();
     for step in &batch.steps {
-        crate::state::MemSnapshot::apply_delta_in_place(&mut state, step.delta());
+        for (key, value) in step.delta().changes() {
+            match value {
+                Some(value) => state.insert_slices(key, value),
+                None => state = state.remove(key),
+            }
+        }
     }
     Ok(PreparedCommit {
         id: checkpoint.snapshot(),
@@ -84,7 +77,6 @@ pub(crate) fn prepare_commit(
         },
         checkpoint,
         state,
-        meta: apply_meta(base_meta, batch),
         marker: batch.state_marker.clone(),
     })
 }
@@ -150,22 +142,6 @@ pub(crate) fn next_checkpoint(
     Ok(Checkpoint::new(generation, parent, height, hash))
 }
 
-/// Apply `meta_puts` then `meta_dels` (an explicit delete wins over a put of
-/// the same key inside one batch; well-formed batches never overlap).
-fn apply_meta(
-    base_meta: &BTreeMap<Vec<u8>, Vec<u8>>,
-    batch: &SharedStorageBatch,
-) -> BTreeMap<Vec<u8>, Vec<u8>> {
-    let mut meta = base_meta.clone();
-    for (key, value) in &batch.meta_puts {
-        meta.insert(key.clone(), value.clone());
-    }
-    for key in &batch.meta_dels {
-        meta.remove(key);
-    }
-    meta
-}
-
 /// Verify a batch body against an already-stored body with the same hash
 /// (content-addressed idempotency: identical content is fine, a hash
 /// collision on different bytes is corruption and rejects the batch).
@@ -193,15 +169,13 @@ pub(crate) fn body_conflict() -> sys::Error {
 /// then visits live rows in key order. Never on consensus hot paths.
 pub(crate) fn scan_snapshot(
     snapshot: &dyn StateSnapshot,
-    base_rows: &BTreeMap<Vec<u8>, Vec<u8>>,
+    base_rows: &PersistMap,
     f: &mut dyn FnMut(&[u8], &[u8]),
 ) -> Ret<()> {
     scan_snapshot_visit(
         snapshot,
         |visit| {
-            for (key, val) in base_rows {
-                visit(key, val);
-            }
+            base_rows.visit(visit);
             Ok(())
         },
         f,

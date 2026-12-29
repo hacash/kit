@@ -53,3 +53,4 @@ Thumbs.db
 
 # Local documentation
 *.md
+!/README.md
