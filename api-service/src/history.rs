@@ -5,7 +5,7 @@ use chain::{ChainBlock, ChainConfig, ChainReader, ForkRead, StableBlocks};
 use engine::receipts::BlockReceipts;
 use hacash_api::{encoded_len, Output};
 use serde_json::{json, Value};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use sys::{errc, errf, Ret, ToHex};
 
 use crate::{ChainQuery, Query};
@@ -18,6 +18,12 @@ enum Source<'a, C: ChainConfig> {
 /// A stable scan holds the published prefix even if a new head arrives.
 pub struct History<'a, C: ChainConfig> {
     source: Source<'a, C>,
+    pub(crate) reader: &'a ChainReader<C>,
+    revision: Cell<Option<([u8; 16], u64)>>,
+    first_retained: Cell<Option<u64>>,
+    extension: Option<ExtensionCheck>,
+    policy: chain_policy::ChainPolicy,
+    last_block: RefCell<Option<(u64, ChainBlock<C>)>>,
     recent: RefCell<Vec<(u64, Option<Arc<BlockReceipts>>)>>,
     pub latest: u64,
     pub stable: u64,
@@ -107,6 +113,9 @@ impl<C: ChainConfig> History<'_, C> {
     pub fn scan_range(&self, q: &Query, single: Option<u64>) -> Ret<Option<ScanRange>> {
         let (start, offset) = q.scan_cursor(single)?;
         if single.is_some_and(|h| h != start || h > self.latest) {
+            if q.get("resume").is_some() {
+                return Err(errc("cursor_invalidated", "scan position changed"));
+            }
             return Err(errf!("invalid block height or cursor"));
         }
         if single.is_some() && q.flag("confirm")? && start > self.stable {
@@ -122,11 +131,35 @@ impl<C: ChainConfig> History<'_, C> {
     }
 
     pub fn block(&self, h: u64) -> Ret<ChainBlock<C>> {
-        match &self.source {
+        if let Some((height, block)) = self.last_block.borrow().as_ref() {
+            if *height == h {
+                return Ok(block.clone());
+            }
+        }
+        let block = match &self.source {
             Source::Stable(view) => view.block(h)?,
             Source::Head(view) => view.typed_block_at_height(h)?,
         }
-        .ok_or_else(|| errf!("block {h} unavailable"))
+        .ok_or_else(|| errf!("block {h} unavailable"))?;
+        self.last_block.replace(Some((h, block.clone())));
+        Ok(block)
+    }
+    // A pinned chain view does not freeze the separately prunable receipt DB.
+    // Check once per request, including continuations, without pinning a writer.
+    fn finish<T>(&self, result: Ret<T>) -> Ret<T> {
+        if let Some((rev, floor)) = self.revision.get() {
+            let (now, next) = self.reader.receipt_revision()?;
+            if now != rev
+                || next < floor
+                || self.first_retained.get().is_some_and(|first| first <= next)
+            {
+                return Err(errc(
+                    chain::codes::READ_ROOT_CHANGED,
+                    "receipt data changed during read",
+                ));
+            }
+        }
+        result
     }
     pub fn receipts(&self, h: u64) -> Ret<Option<Arc<BlockReceipts>>> {
         // Keep the current and previous record so a continuation is bound to
@@ -135,10 +168,52 @@ impl<C: ChainConfig> History<'_, C> {
         if let Some((_, record)) = recent.iter().find(|(height, _)| *height == h) {
             return Ok(record.clone());
         }
+        let corrupt =
+            |e: sys::Error| errc("receipt_corrupt", format!("receipt at height {h}: {e}"));
+        if h <= self.stable && h != 0 {
+            let (_, floor) = match self.revision.get() {
+                Some(stamp) => stamp,
+                None => {
+                    let stamp = self.reader.receipt_revision()?;
+                    self.revision.set(Some(stamp));
+                    stamp
+                }
+            };
+            // Storage may already have rolled its window before the new stable
+            // root is published. A stamp taken in that gap cannot detect it
+            // by comparing revisions at the end of the request.
+            if let Source::Stable(view) = &self.source {
+                if h <= floor {
+                    view.check_receipt_window(h)?;
+                }
+            }
+            if h > floor {
+                self.first_retained
+                    .set(Some(self.first_retained.get().unwrap_or(h).min(h)));
+            }
+        }
         let record = match &self.source {
             Source::Stable(view) => view.receipts(h),
             Source::Head(view) => view.receipts_at_height(h),
-        }?;
+        }
+        .map_err(|e| {
+            if e.is(engine::codes::STORAGE_CORRUPT) || e.is(sys::codes::INVALID_FORMAT) {
+                corrupt(e)
+            } else {
+                e
+            }
+        })?;
+        if let Some(r) = &record {
+            let block = self.block(h)?;
+            crate::receipt_check::validate_with_extensions(
+                block.hash(),
+                &block.block().txs,
+                r,
+                self.policy.context(),
+                self.extension,
+            )
+            .map_err(corrupt)?;
+        }
         if recent.len() >= 2 {
             recent.remove(0);
         }
@@ -147,35 +222,59 @@ impl<C: ChainConfig> History<'_, C> {
     }
 }
 
+/// Return true for a recognized extension version after checking its payload.
+pub type ExtensionCheck =
+    fn(&engine::receipts::Event, chain_policy::DecodeContext<'_>) -> Ret<bool>;
+
 pub fn read_history<C: ChainConfig, T>(
     r: &ChainReader<C>,
     stable: bool,
+    read: impl FnOnce(&History<'_, C>, &dyn StateRead) -> Ret<T>,
+) -> Ret<T> {
+    read_history_checked(r, stable, None, read)
+}
+
+pub fn read_history_checked<C: ChainConfig, T>(
+    r: &ChainReader<C>,
+    stable: bool,
+    extension: Option<ExtensionCheck>,
     read: impl FnOnce(&History<'_, C>, &dyn StateRead) -> Ret<T>,
 ) -> Ret<T> {
     if stable {
         let view = r.stable_blocks()?;
         let end = view.tip().height;
         let history = History {
+            reader: r,
+            revision: Cell::new(None),
+            first_retained: Cell::new(None),
+            extension,
             recent: RefCell::default(),
+            policy: r.codec().address_policy(),
+            last_block: RefCell::default(),
             source: Source::Stable(&view),
             latest: r.head()?.height,
             stable: end,
             end,
         };
-        view.with_state(|state| read(&history, state))
+        let result = view.with_state(|state| read(&history, state));
+        history.finish(result)
     } else {
         r.read_canonical(|head, state| {
             let latest = head.tip().height;
-            read(
-                &History {
-                    recent: RefCell::default(),
-                    source: Source::Head(head),
-                    latest,
-                    stable: head.stable_height(),
-                    end: latest,
-                },
-                state,
-            )
+            let history = History {
+                reader: r,
+                revision: Cell::new(None),
+                first_retained: Cell::new(None),
+                extension,
+                recent: RefCell::default(),
+                policy: r.codec().address_policy(),
+                last_block: RefCell::default(),
+                source: Source::Head(head),
+                latest,
+                stable: head.stable_height(),
+                end: latest,
+            };
+            history.finish(read(&history, state))
         })
     }
 }

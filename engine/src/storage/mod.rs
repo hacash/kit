@@ -94,6 +94,12 @@ pub trait BootStore: Send + Sync {
 
 /// Committed state storage. Each backend synchronizes its own publications.
 pub trait Storage: Send + Sync {
+    /// Optional independent, disposable database for the query service.
+    /// Execution, checkpoint publication and recovery must never depend on it.
+    fn open_history_cache(&self) -> Ret<Option<Box<dyn StateDB>>> {
+        Ok(None)
+    }
+
     fn flush_interval(&self) -> Option<std::time::Duration> {
         None
     }
@@ -105,6 +111,11 @@ pub trait Storage: Send + Sync {
 
     fn receipt_config(&self) -> Option<ReceiptConfig> {
         None
+    }
+
+    /// Receipt dataset revision and inclusive persisted prune boundary.
+    fn receipt_revision(&self) -> Ret<([u8; 16], u64)> {
+        Ok(([0; 16], 0))
     }
 
     fn load_receipts(&self, _height: u64, _hash: &Hash) -> Ret<Option<Arc<BlockReceipts>>> {
@@ -243,4 +254,20 @@ pub trait Storage: Send + Sync {
     /// Used by hosts for state export / comparison — never on consensus hot
     /// paths.
     fn scan_state(&self, snapshot: &dyn StateSnapshot, f: &mut dyn FnMut(&[u8], &[u8])) -> Rerr;
+
+    /// Visit a namespace of a pinned durable snapshot. Ordered databases can seek directly.
+    fn visit_stable_prefix(
+        &self,
+        snapshot: &dyn StateSnapshot,
+        prefix: &[u8],
+        visit: &mut dyn FnMut(&[u8], &[u8]) -> Rerr,
+    ) -> Rerr {
+        let mut status = Ok(());
+        self.scan_state(snapshot, &mut |k, v| {
+            if status.is_ok() && k.starts_with(prefix) {
+                status = visit(k, v);
+            }
+        })?;
+        status
+    }
 }

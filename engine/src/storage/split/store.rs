@@ -34,7 +34,8 @@ impl SplitStorage {
             self.state.flush()?;
             if let Some(store) = &self.receipts {
                 if let Some(floor) = self.prune_floor(self.checkpoint().height()) {
-                    let _view = self.receipt_view.write().map_err(|_| writes_frozen())?;
+                    let mut view = self.receipt_view.write().map_err(|_| writes_frozen())?;
+                    view.floor.take();
                     store.prune_before(floor)?;
                     store.flush()?;
                 }
@@ -49,6 +50,10 @@ impl SplitStorage {
 }
 
 impl Storage for SplitStorage {
+    fn open_history_cache(&self) -> Ret<Option<Box<dyn sys::kv::StateDB>>> {
+        self.history_cache.as_ref().map(|open| open()).transpose()
+    }
+
     fn flush_interval(&self) -> Option<std::time::Duration> {
         self.state.flush_interval()
     }
@@ -65,8 +70,23 @@ impl Storage for SplitStorage {
         self.receipt_config.clone()
     }
 
-    fn load_receipts(&self, height: u64, hash: &Hash) -> Ret<Option<Arc<BlockReceipts>>> {
+    fn receipt_revision(&self) -> Ret<([u8; 16], u64)> {
         let view = self.receipt_view.read().map_err(|_| writes_frozen())?;
+        match &self.receipts {
+            Some(store) => {
+                // A buffered publication can hide pruned rows before disk cleanup.
+                let mut floor = view.floor(store.as_ref())?;
+                if self.state.flush_interval().is_some() {
+                    floor = floor.max(self.prune_floor(self.checkpoint().height()).unwrap_or(0));
+                }
+                Ok((view.revision(store.as_ref())?, floor.saturating_sub(1)))
+            }
+            None => Ok(([0; 16], 0)),
+        }
+    }
+
+    fn load_receipts(&self, height: u64, hash: &Hash) -> Ret<Option<Arc<BlockReceipts>>> {
+        let mut view = self.receipt_view.read().map_err(|_| writes_frozen())?;
         if self.frozen.is_poisoned() {
             return Err(writes_frozen());
         }
@@ -80,10 +100,11 @@ impl Storage for SplitStorage {
         {
             drop(view);
             _writer = self.frozen.lock().map_err(|_| writes_frozen())?;
+            view = self.receipt_view.read().map_err(|_| writes_frozen())?;
             current = self.current();
         }
         Ok(self
-            .committed_receipt(current.as_deref(), height, hash)?
+            .committed_receipt(current.as_deref(), &view, height, hash)?
             .map(|(_, record)| record))
     }
 
@@ -94,7 +115,8 @@ impl Storage for SplitStorage {
                 self.flush_locked(&mut frozen)?;
             }
             let limit = before.min(self.checkpoint().height().saturating_add(1));
-            let _view = self.receipt_view.write().map_err(|_| writes_frozen())?;
+            let mut view = self.receipt_view.write().map_err(|_| writes_frozen())?;
+            view.floor.take();
             store.prune_before(limit).map_err(|error| {
                 *frozen = true;
                 uncertain("receipt pruning", error)
@@ -110,15 +132,16 @@ impl Storage for SplitStorage {
         selector: crate::receipts::Selector,
     ) -> Ret<usize> {
         let mut frozen = self.writer()?;
-        let _view = self.receipt_view.write().map_err(|_| writes_frozen())?;
+        let mut view = self.receipt_view.write().map_err(|_| writes_frozen())?;
         let Some((store, record)) =
-            self.committed_receipt(self.current().as_deref(), height, hash)?
+            self.committed_receipt(self.current().as_deref(), &view, height, hash)?
         else {
             return Ok(0);
         };
         let Some((record, removed)) = strip_events(record, selector) else {
             return Ok(0);
         };
+        view.revision.take();
         store.write_receipts(&[(height, record)]).map_err(|error| {
             *frozen = true;
             uncertain("receipt event deletion", error)
@@ -265,6 +288,17 @@ impl Storage for SplitStorage {
         let ancestor = durable_ancestor(snapshot);
         let durable = ancestor.as_deref().unwrap_or(snapshot);
         self.pinned(durable)?.db.get(&key_with(META, key))
+    }
+
+    fn visit_stable_prefix(
+        &self,
+        snapshot: &dyn StateSnapshot,
+        prefix: &[u8],
+        visit: &mut dyn FnMut(&[u8], &[u8]) -> Rerr,
+    ) -> Rerr {
+        self.pinned(snapshot)?
+            .db
+            .try_scan_prefix(&key_with(STATE, prefix), &mut |k, v| visit(&k[1..], v))
     }
 
     fn scan_state(

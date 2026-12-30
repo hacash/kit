@@ -7,9 +7,11 @@ use base::ActionOf;
 use chain::{ChainConfig, ChainReader};
 use serde_json::{json, Value};
 use server::http::{Output, Routes};
+use std::sync::Arc;
 use sys::{errf, Ret, ToHex};
 
-use crate::{read_history, EventProfile, History, Page, Query, ScanRange};
+use crate::transactions::{reward_lookup, RewardLookup};
+use crate::{EventProfile, History, Page, Query, ScanRange};
 
 pub use api_service::events::{entries, Filter};
 
@@ -29,22 +31,38 @@ pub fn register<C: ChainConfig + 'static>(
 ) where
     ActionOf<C::Engine>: ActionDescribe,
 {
+    register_indexed(
+        routes,
+        api_service::HistoryIndex::new(reader),
+        profile,
+        max_size,
+    );
+}
+
+pub fn register_indexed<C: ChainConfig + 'static>(
+    routes: &mut Routes,
+    index: Arc<api_service::HistoryIndex<C>>,
+    profile: EventProfile<C>,
+    max_size: usize,
+) where
+    ActionOf<C::Engine>: ActionDescribe,
+{
     routes.register("/events", false, move |params, _| {
         let q = Query(params);
-        read_history(
-            &reader,
+        index.read_history(
             q.flag("confirm")? && q.get("id").is_none(),
-            |head, state| scan(&q, head, state, profile, max_size),
+            |head, state| scan(&q, head, state, profile, max_size, &index),
         )
     });
 }
 
-fn scan<C: ChainConfig>(
+fn scan<C: ChainConfig + 'static>(
     q: &Query,
     head: &History<'_, C>,
     state: &dyn StateRead,
     profile: EventProfile<C>,
     max_size: usize,
+    index: &Arc<api_service::HistoryIndex<C>>,
 ) -> Ret<Output>
 where
     ActionOf<C::Engine>: ActionDescribe,
@@ -63,12 +81,21 @@ where
     let tip = head.latest;
     let stable = head.stable;
     let single = if let Some(tx_id) = tx_id {
-        Some(
-            CoreStateRead::wrap(state)
-                .tx_exist(&tx_id)?
-                .ok_or_else(|| errf!("transaction not confirmed"))?
-                .uint(),
-        )
+        Some(match CoreStateRead::wrap(state).tx_exist(&tx_id)? {
+            Some(h) => h.uint(),
+            // A continuation already resolved this ID on the original
+            // branch. Losing it invalidates the scan, not the original ID.
+            None => match reward_lookup(index, head, tx_id, q, "/events").map_err(|e| {
+                if q.get("resume").is_some() && e.is("transaction_not_found") {
+                    sys::errc("cursor_invalidated", "transaction left the scanned branch")
+                } else {
+                    e
+                }
+            })? {
+                RewardLookup::At(h) => h,
+                RewardLookup::Reply(out) => return q.enforce_budget(out, max_size),
+            },
+        })
     } else {
         height
     };
@@ -80,6 +107,20 @@ where
     }) = head.scan_range(q, single)?
     else {
         return head.single(q, "/events", json!({"unstable":true}));
+    };
+    // Validate positions against the body even when receipts were pruned.
+    let positions = if let Some(id) = tx_id {
+        Some(api_service::events::positions(
+            &head.block(h)?.block().txs,
+            id,
+        )?)
+    } else if let Some(i) = tx {
+        if i >= head.block(h)?.block().txs.len() {
+            return Err(errf!("tx_index out of range"));
+        }
+        Some(vec![i])
+    } else {
+        None
     };
     head.paged(
         q,
@@ -95,8 +136,9 @@ where
             let mut envelope = json!({
                 "start_height":h, "target_height":end,
                 "ret":0,"latest_height":tip,"stable_height":stable,"available":features.is_some(),
-                "features":profile.names(&features.clone().unwrap_or_default()),"list":[],"next_cursor":null
+                "list":[],"next_cursor":null
             });
+            profile.coverage(&mut envelope, &features.clone().unwrap_or_default());
             if q.include("context") {
                 envelope["coverage"] = json!(if features.is_some() {
                     "collected"
@@ -112,28 +154,16 @@ where
                 if let Some(r) = &record {
                     let block = head.block(h)?;
                     let txs = &block.block().txs;
-                    if r.transactions.len() != txs.len() {
-                        return Err(errf!("receipt transaction count mismatch"));
-                    }
-                    let selected = if let Some(tx_id) = tx_id {
-                        Some(
-                            txs.iter()
-                                .position(|t| t.id() == tx_id)
-                                .ok_or_else(|| errf!("transaction not in indexed block"))?,
-                        )
-                    } else {
-                        tx
-                    };
-                    if selected.is_some_and(|i| i >= txs.len()) {
-                        return Err(errf!("tx_index out of range"));
-                    }
                     let total = r.transactions.iter().map(|t| t.events.len()).sum::<usize>()
                         + r.block_events.len();
                     if offset > total {
                         return Err(errf!("event cursor out of range"));
                     }
                     for (ordinal, (pos, i, event)) in entries(r).enumerate().skip(offset) {
-                        if (selected.is_some() && pos != selected) || !filter.candidate(event) {
+                        if positions.as_ref().is_some_and(|selected| {
+                            !pos.is_some_and(|p| selected.binary_search(&p).is_ok())
+                        }) || !filter.candidate(event)
+                        {
                             continue;
                         }
                         let t = pos.map(|p| &txs[p]);
@@ -141,7 +171,8 @@ where
                             event,
                             i,
                             t.map_or(&[][..], |t| t.tx().actions()),
-                            unit,state.decode_context(),
+                            unit,
+                            state.decode_context(),
                         )?;
                         if !filter.matches(&row) {
                             continue;
@@ -161,6 +192,8 @@ where
                             return page.finish();
                         }
                     }
+                } else if offset != 0 {
+                    return Err(errf!("event cursor unavailable at this height"));
                 }
                 h += 1;
                 offset = 0;

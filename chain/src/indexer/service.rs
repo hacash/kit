@@ -68,7 +68,25 @@ impl<C: ChainConfig + 'static> PreparedIndex<C> {
                         }
                         let drain = draining();
                         let height = changes.latest().height;
-                        if scanned != reader.stable()? {
+                        let current = reader.stable()?;
+                        if scanned != current {
+                            let pending = current.height.saturating_sub(scanned.height);
+                            if let Some((count, timeout)) =
+                                indexer.coalesce(pending).filter(|(n, _)| {
+                                    initialized
+                                        && !drain
+                                        && pending < *n
+                                        && reader
+                                            .receipt_config()
+                                            .is_none_or(|c| c.keep_blocks == 0)
+                                })
+                            {
+                                // The original timeout is never reset by intermediate tips.
+                                worker_subscription.wait_after(
+                                    scanned.height.saturating_add(count).saturating_sub(1),
+                                    Some(timeout),
+                                );
+                            }
                             match catch_up(&reader, indexer.as_mut(), &stopping) {
                                 Ok(Some(tip)) => scanned = tip,
                                 Ok(None) => return Ok(()),
@@ -84,11 +102,30 @@ impl<C: ChainConfig + 'static> PreparedIndex<C> {
                             initialized = true;
                             set_ready(&worker_ready, Ok(true));
                         }
-                        if drain && scanned == reader.stable()? {
+                        let timeout = indexer.flush_after();
+                        if !drain
+                            && !matches!(
+                                worker_subscription.wait_after(height, timeout),
+                                super::StableWait::Timeout
+                            )
+                        {
+                            continue;
+                        }
+                        if stopping() {
                             return Ok(());
                         }
-                        if !drain {
-                            worker_subscription.wait_after(height, None);
+                        if timeout.is_some() {
+                            let blocks = reader.stable_blocks()?;
+                            if blocks.tip() != scanned {
+                                continue;
+                            }
+                            match indexer.flush(&blocks, &stopping) {
+                                Err(error) if !drain && error.is("index_retry") => continue,
+                                result => result?,
+                            }
+                        }
+                        if drain && scanned == reader.stable()? {
+                            return Ok(());
                         }
                     }
                 }))

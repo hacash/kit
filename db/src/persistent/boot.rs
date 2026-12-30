@@ -86,12 +86,36 @@ impl BootStore for Database {
             } else {
                 None
             };
-        Ok(SplitStorage::open_with_receipts(
+        let mut storage = SplitStorage::open_with_receipts(
             Box::new(block),
             state,
             self.receipt_config.clone(),
             receipts,
-        )?)
+        )?;
+        // Keep the same layout lock. Do not create/open the optional member
+        // during replay or boot. It has its own bounded cache and commits.
+        let cache = Database {
+            root: self.root.clone(),
+            receipt_config: None,
+            backend: self.backend,
+            small_machine: true,
+            sync: false,
+            lock: self.lock.clone(),
+            operation: Default::default(),
+        };
+        Arc::get_mut(&mut storage)
+            .expect("unpublished split storage")
+            .set_history_cache(move || {
+                let _guard = cache
+                    .operation
+                    .lock()
+                    .map_err(|_| errc("history_index_failed", "cache open interrupted"))?;
+                cache.open_member(
+                    &cache.root.join(format!("history_v1_state_v{version}")),
+                    false,
+                )
+            });
+        Ok(storage)
     }
 
     fn rebuild_receipts(

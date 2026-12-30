@@ -1,31 +1,12 @@
 //! Resolve an event path to its source action and render one receipt event.
 
 use super::{asset, EventProfile};
-use base::action::{ActionConf, ActionDescribe};
+use base::action::ActionDescribe;
 use base::ActionOf;
 use chain::ChainConfig;
 use engine::receipts::{Event, EventData, TexValue};
 use serde_json::{json, Value};
 use sys::{Ret, ToHex};
-
-fn source<'a, A: ActionConf>(actions: &'a [A], path: &[u32]) -> Option<&'a A> {
-    let (index, mut tail) = path.split_first()?;
-    let mut action = actions.get(*index as usize)?;
-    while !tail.is_empty() {
-        let nested = action.nested()?;
-        let branch = if nested.branches.len() == 1 {
-            0
-        } else {
-            let (b, rest) = tail.split_first()?;
-            tail = rest;
-            *b as usize
-        };
-        let (i, rest) = tail.split_first()?;
-        action = *nested.branches.get(branch)?.get(*i as usize)?;
-        tail = rest;
-    }
-    Some(action)
-}
 
 impl<C: ChainConfig> EventProfile<C>
 where
@@ -37,7 +18,7 @@ where
         actions: &'a [ActionOf<C::Engine>],
         event: &Event,
     ) -> Option<&'a ActionOf<C::Engine>> {
-        source(actions, event.path.as_slice())
+        api_service::events::source(actions, event.path.as_slice())
     }
 
     pub(crate) fn event(

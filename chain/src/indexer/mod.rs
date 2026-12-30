@@ -14,6 +14,21 @@ pub use service::{IndexService, PreparedIndex};
 pub use subscription::{StableChanges, StableSubscription, StableWait};
 
 pub trait Indexer<C: ChainConfig> {
+    /// Optional bounded wait before acquiring a stable view. Returns the
+    /// desired pending height count and maximum wait from this notification.
+    fn coalesce(&self, _pending: u64) -> Option<(u64, std::time::Duration)> {
+        None
+    }
+
+    /// Deferred publications must also finish on a quiet chain or graceful drain.
+    fn flush_after(&self) -> Option<std::time::Duration> {
+        None
+    }
+
+    fn flush(&mut self, _blocks: &StableBlocks<'_, C>, _stopping: &dyn Fn() -> bool) -> Rerr {
+        Ok(())
+    }
+
     fn scan(&mut self, blocks: &StableBlocks<'_, C>, stopping: &dyn Fn() -> bool) -> Rerr;
 }
 

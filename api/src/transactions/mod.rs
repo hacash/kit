@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use server::http::{Output, Routes};
 use sys::{errf, Ret, ToHex};
 
-use crate::{read_history, EventProfile, Page, Query};
+use crate::{EventProfile, Page, Query};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Selector {
@@ -63,6 +63,41 @@ struct TxLocation {
 mod describe;
 pub use describe::action_json;
 pub(crate) use describe::describe;
+
+pub(crate) enum RewardLookup {
+    At(u64),
+    Reply(Output),
+}
+
+pub(crate) fn reward_lookup<C: ChainConfig + 'static>(
+    index: &Arc<api_service::HistoryIndex<C>>,
+    head: &crate::History<'_, C>,
+    id: field::Hash,
+    query: &Query,
+    route: &str,
+) -> Ret<RewardLookup> {
+    let mut heights = index.reward_heights(head, &id)?;
+    if heights.is_empty() {
+        return Err(sys::errc("transaction_not_found", "transaction not found"));
+    }
+    if query.flag("confirm")? {
+        heights.retain(|&h| h <= head.stable);
+    }
+    Ok(match heights.as_slice() {
+        [] => RewardLookup::Reply(head.single(query, route, json!({"unstable":true}))?),
+        [height] => RewardLookup::At(*height),
+        _ => RewardLookup::Reply(head.single(
+            query,
+            route,
+            json!({
+                "ret":1, "code":"ambiguous_transaction",
+                "err":"repeated reward ID, select a height and tx_index=0",
+                "tx_id":id.as_ref().to_hex(),"tx_index":0,"heights":heights
+            }),
+        )?),
+    })
+}
+
 pub fn register<C: ChainConfig + 'static, X: ExtensionObject>(
     routes: &mut Routes,
     reader: ChainReader<C>,
@@ -73,8 +108,29 @@ pub fn register<C: ChainConfig + 'static, X: ExtensionObject>(
 ) where
     ActionOf<C::Engine>: ActionDescribe,
 {
+    register_indexed(
+        routes,
+        api_service::HistoryIndex::new(reader),
+        pool,
+        annotate,
+        max_size,
+        events,
+    );
+}
+
+pub fn register_indexed<C: ChainConfig + 'static, X: ExtensionObject>(
+    routes: &mut Routes,
+    history: Arc<api_service::HistoryIndex<C>>,
+    pool: Arc<NodeTransactions<C, X>>,
+    annotate: fn(&ChainTx<C>, &mut Value),
+    max_size: usize,
+    events: EventProfile<C>,
+) where
+    ActionOf<C::Engine>: ActionDescribe,
+{
     for path in ["/transaction", "/transfer", "/receipt"] {
-        let r = reader.clone();
+        let history = history.clone();
+        let r = history.reader().clone();
         let pool = pool.clone();
         routes.register(path, false, move |params, _| {
             let p = Query(params);
@@ -101,22 +157,8 @@ pub fn register<C: ChainConfig + 'static, X: ExtensionObject>(
                 }
             };
             let stable_only = p.flag("confirm")?;
-            read_history(&r, stable_only && tx_id.is_none(), |head, state| {
-                let load = |height: u64,
-                            count: usize|
-                 -> Ret<Option<Arc<engine::receipts::BlockReceipts>>> {
-                    if !include {
-                        return Ok(None);
-                    }
-                    let record = head.receipts(height)?;
-                    if record
-                        .as_ref()
-                        .is_some_and(|r| r.transactions.len() != count)
-                    {
-                        return Err(errf!("receipt transaction count mismatch"));
-                    }
-                    Ok(record)
-                };
+            history.read_history(stable_only && tx_id.is_none(), |head, state| {
+                let load = |h| if include { head.receipts(h) } else { Ok(None) };
                 let confirmed = |block: &chain::ChainBlock<C>,
                                  index: usize,
                                  record: Option<&engine::receipts::BlockReceipts>|
@@ -151,7 +193,7 @@ pub fn register<C: ChainConfig + 'static, X: ExtensionObject>(
                 if let Selector::Block(h) = selector {
                     let block = head.block(h)?;
                     let stable = h <= head.stable;
-                    let record = load(h, block.block().txs.len())?;
+                    let record = load(h)?;
                     let result = events.block(
                         &block,
                         record.as_deref(),
@@ -186,7 +228,7 @@ pub fn register<C: ChainConfig + 'static, X: ExtensionObject>(
                             if i >= len {
                                 return Err(errf!("cursor index out of range"));
                             }
-                            let record = load(h, len)?;
+                            let record = load(h)?;
                             while i < len {
                                 let next = if i + 1 < len {
                                     json!(format!("{h}:{}", i + 1))
@@ -219,39 +261,54 @@ pub fn register<C: ChainConfig + 'static, X: ExtensionObject>(
                     Selector::Id(id) => match CoreStateRead::wrap(state).tx_exist(&id)? {
                         Some(h) => h.uint(),
                         None => {
-                            let t = pool.pool().get(&id)?.ok_or_else(|| {
-                                sys::errc("transaction_not_found", "transaction not found")
-                            })?;
-                            if stable_only {
-                                return head.single(
-                                    &p,
-                                    path,
-                                    json!({"pending":true,"unstable":true}),
-                                );
+                            if let Some(t) = pool.pool().get(&id)? {
+                                if stable_only {
+                                    return head.single(
+                                        &p,
+                                        path,
+                                        json!({"pending":true,"unstable":true}),
+                                    );
+                                }
+                                let mut v = render(&t)?;
+                                if only {
+                                    v["available"] = json!(false)
+                                } else if include {
+                                    v["receipt"] = json!({"available":false})
+                                }
+                                v["pending"] = json!(true);
+                                return head.single(&p, path, v);
                             }
-                            let mut v = render(&t)?;
-                            if only {
-                                v["available"] = json!(false)
-                            } else if include {
-                                v["receipt"] = json!({"available":false})
+                            match reward_lookup(&history, head, id, &p, path)? {
+                                RewardLookup::At(h) => h,
+                                RewardLookup::Reply(out) => return p.enforce_budget(out, max_size),
                             }
-                            v["pending"] = json!(true);
-                            return head.single(&p, path, v);
                         }
                     },
                     _ => unreachable!("scan and block handled above"),
                 };
                 let block = head.block(height)?;
                 let txs = &block.block().txs;
-                let index = index
-                    .or_else(|| txs.iter().position(|tx| Some(tx.id()) == tx_id))
-                    .ok_or_else(|| errf!("transaction not found in block"))?;
-                txs.get(index)
-                    .ok_or_else(|| errf!("tx_index out of range"))?;
                 if stable_only && height > head.stable {
                     return head.single(&p, path, json!({"unstable":true}));
                 }
-                let record = load(height, txs.len())?;
+                let index = if let Some(id) = tx_id {
+                    let positions = api_service::events::positions(txs, id)?;
+                    if positions.len() > 1 {
+                        let conflict = json!({
+                            "ret":1, "code":"ambiguous_transaction",
+                            "err":"multiple executions, select height and tx_index",
+                            "tx_id":id.as_ref().to_hex(),"height":height,
+                            "block_hash":block.hash().as_ref().to_hex(),"tx_indexes":positions
+                        });
+                        return p.enforce_budget(Output::Json(conflict), max_size);
+                    }
+                    positions[0]
+                } else {
+                    index
+                        .filter(|&i| i < txs.len())
+                        .ok_or_else(|| errf!("tx_index out of range"))?
+                };
+                let record = load(height)?;
                 head.single(&p, path, confirmed(&block, index, record.as_deref())?)
             })
         });

@@ -74,6 +74,12 @@ impl DBRead for LockedRead {
             .map_err(|e| classify_state(self.state, e))
     }
 
+    fn prefix_bounds(&self, prefix: &[u8]) -> Ret<Option<(Vec<u8>, Vec<u8>)>> {
+        self.snapshot
+            .prefix_bounds(prefix)
+            .map_err(|e| classify_state(self.state, e))
+    }
+
     fn is_empty(&self) -> Ret<bool> {
         self.snapshot
             .is_empty()

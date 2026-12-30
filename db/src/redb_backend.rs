@@ -180,6 +180,22 @@ impl DBRead for RedbRead {
         Ok(())
     }
 
+    fn prefix_bounds(&self, prefix: &[u8]) -> Ret<Option<(Vec<u8>, Vec<u8>)>> {
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        let end = sys::kv::prefix_end(prefix);
+        let bounds = (Included(prefix), end.as_deref().map_or(Unbounded, Excluded));
+        let mut range = self.table.range(bounds).map_err(read_error)?;
+        let Some((key, _)) = range.next().transpose().map_err(read_error)? else {
+            return Ok(None);
+        };
+        let first = key.value().to_vec();
+        let last = match range.next_back().transpose().map_err(read_error)? {
+            Some((key, _)) => key.value().to_vec(),
+            None => first.clone(),
+        };
+        Ok(Some((first, last)))
+    }
+
     fn is_empty(&self) -> Ret<bool> {
         self.table.is_empty().map_err(read_error)
     }
@@ -197,4 +213,38 @@ fn read_error(error: impl Into<redb::Error>) -> Error {
 
 fn write_error(error: impl Display) -> Error {
     errc(codes::COMMIT_UNCERTAIN, format!("redb write: {error}"))
+}
+
+#[test]
+fn receipt_revision_survives_append_and_prune_but_not_rewrite_or_replacement() {
+    use engine::receipts::{BlockReceipts, Features};
+    use engine::storage::{KvReceiptStore, ReceiptStore};
+    let dir = tempfile::tempdir().unwrap();
+    let open = |name: &str| {
+        KvReceiptStore::open(Box::new(
+            RedbDB::open_with_sync(&dir.path().join(name), true, true).unwrap(),
+        ))
+        .unwrap()
+    };
+    let store = open("a");
+    let first = store.revision().unwrap();
+    let receipt = Arc::new(BlockReceipts {
+        block_hash: field::Hash::from([7; 32]),
+        features: Features::new([]),
+        transactions: vec![],
+        block_events: vec![],
+    });
+    store.write_receipts(&[(1, receipt.clone())]).unwrap();
+    store.write_receipts(&[(2, receipt.clone())]).unwrap();
+    store.prune_before(2).unwrap();
+    assert_eq!(store.revision().unwrap(), first);
+    drop(store);
+    let store = open("a");
+    assert_eq!(store.revision().unwrap(), first);
+    assert_ne!(open("b").revision().unwrap(), first);
+    store.write_receipts(&[(2, receipt)]).unwrap();
+    let second = store.revision().unwrap();
+    assert_ne!(second, first);
+    store.truncate_after(1).unwrap();
+    assert_ne!(store.revision().unwrap(), second);
 }

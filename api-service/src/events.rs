@@ -95,3 +95,39 @@ pub fn entries(record: &BlockReceipts) -> impl Iterator<Item = (Option<usize>, u
                 .map(|(i, e)| (None, i, e)),
         )
 }
+
+/// Resolve nested action indexes in a transaction event path.
+pub fn source<'a, A: base::ActionConf>(actions: &'a [A], path: &[u32]) -> Option<&'a A> {
+    let (index, mut tail) = path.split_first()?;
+    let mut action = actions.get(*index as usize)?;
+    while !tail.is_empty() {
+        let nested = action.nested()?;
+        let branch = if nested.branches.len() == 1 {
+            0
+        } else {
+            let (b, rest) = tail.split_first()?;
+            tail = rest;
+            *b as usize
+        };
+        let (i, rest) = tail.split_first()?;
+        action = *nested.branches.get(branch)?.get(*i as usize)?;
+        tail = rest;
+    }
+    Some(action)
+}
+
+/// Transaction IDs can repeat within a historical block. Preserve execution order.
+pub fn positions<A, P>(txs: &[base::types::TxRef<A, P>], id: field::Hash) -> Ret<Vec<usize>> {
+    let positions: Vec<_> = txs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| (t.id() == id).then_some(i))
+        .collect();
+    if positions.is_empty() {
+        return Err(sys::errc(
+            engine::codes::STORAGE_CORRUPT,
+            "transaction not in indexed block",
+        ));
+    }
+    Ok(positions)
+}

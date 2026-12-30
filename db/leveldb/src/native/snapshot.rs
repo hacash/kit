@@ -109,6 +109,34 @@ impl DBRead for Snapshot {
         cursor.check_error()
     }
 
+    fn prefix_bounds(&self, prefix: &[u8]) -> Ret<Option<(Vec<u8>, Vec<u8>)>> {
+        check_key(prefix)?;
+        let mut cursor = self.cursor()?;
+        cursor.seek(prefix);
+        cursor.check_error()?;
+        if !cursor.valid() || !cursor.key()?.starts_with(prefix) {
+            return Ok(None);
+        }
+        let first = cursor.key()?.to_vec();
+        if let Some(end) = sys::kv::prefix_end(prefix) {
+            cursor.seek(&end);
+            cursor.check_error()?;
+            if cursor.valid() {
+                // SAFETY: The live cursor points past the nonempty range.
+                unsafe { leveldb_iter_prev(cursor.handle.as_ptr()) };
+            } else {
+                cursor.seek_last();
+            }
+        } else {
+            cursor.seek_last();
+        }
+        cursor.check_error()?;
+        if !cursor.valid() || !cursor.key()?.starts_with(prefix) {
+            return Err(read_error("inconsistent LevelDB prefix bounds"));
+        }
+        Ok(Some((first, cursor.key()?.to_vec())))
+    }
+
     fn is_empty(&self) -> Ret<bool> {
         let mut cursor = self.cursor()?;
         cursor.seek(&[]);
@@ -153,6 +181,11 @@ impl Cursor<'_> {
     fn seek(&mut self, key: &[u8]) {
         // SAFETY: The cursor is live and the key is valid for the given length.
         unsafe { leveldb_iter_seek(self.handle.as_ptr(), bytes_ptr(key), key.len()) }
+    }
+
+    fn seek_last(&mut self) {
+        // SAFETY: The live cursor is exclusively borrowed during movement.
+        unsafe { leveldb_iter_seek_to_last(self.handle.as_ptr()) }
     }
 
     fn valid(&self) -> bool {

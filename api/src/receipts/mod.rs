@@ -68,15 +68,39 @@ impl<C: ChainConfig> EventProfile<C> {
         COMMON
             .iter()
             .chain(self.features)
-            .filter_map(|&(name, group)| features.any(group).then_some(name))
+            .filter_map(|&(name, group)| {
+                (!group.is_empty() && group.iter().all(|&s| features.contains(s))).then_some(name)
+            })
             .collect()
+    }
+
+    /// Keep complete groups in features. Describe partial or custom
+    /// selections exactly without enlarging ordinary full-coverage pages.
+    pub(super) fn coverage(self, out: &mut Value, features: &r::Features) {
+        let names = self.names(features);
+        let groups = COMMON.iter().chain(self.features);
+        if features.selectors().iter().any(|s| {
+            !groups
+                .clone()
+                .any(|(name, group)| names.contains(name) && group.contains(s))
+        }) {
+            out["selectors"] = json!(features
+                .selectors()
+                .iter()
+                .map(|s| [s.namespace, s.code])
+                .collect::<Vec<_>>());
+        }
+        out["features"] = json!(names);
     }
 
     pub(super) fn status(self, config: Option<r::ReceiptConfig>) -> Value {
         match config {
             None => json!({"enabled":false}),
             Some(c) => {
-                json!({"enabled":true,"open_height":c.open_height,"keep_blocks":c.keep_blocks,"features":self.names(&c.features)})
+                let mut v =
+                    json!({"enabled":true,"open_height":c.open_height,"keep_blocks":c.keep_blocks});
+                self.coverage(&mut v, &c.features);
+                v
             }
         }
     }
@@ -128,7 +152,7 @@ where
             "timestamp":block.block().header.timestamp.value(),"stable":stable,"available":record.is_some()
         });
         if let Some(r) = record {
-            v["features"] = json!(self.names(&r.features));
+            self.coverage(&mut v, &r.features);
             let mut rows = Vec::with_capacity(r.transactions.len());
             v["transactions"] = json!([]);
             v["block_events"] = self.block_events(r, unit, ctx)?;
@@ -167,7 +191,7 @@ where
         };
         let mut v = self.tx_fields(block, tx, index, unit, ctx)?;
         v["available"] = json!(true);
-        v["features"] = json!(self.names(&block.features));
+        self.coverage(&mut v, &block.features);
         Ok(v)
     }
 

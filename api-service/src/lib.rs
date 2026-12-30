@@ -4,15 +4,21 @@
 
 pub mod events;
 mod history;
+mod history_index;
 mod input;
 mod page;
 mod query;
+mod receipt_check;
 
 pub use hacash_api::{decimal, wire, PageBudget, Query};
-pub use history::{read_history, History, ReceiptCursor, ScanRange};
+pub use history::{
+    read_history, read_history_checked, ExtensionCheck, History, ReceiptCursor, ScanRange,
+};
+pub use history_index::{ExactFees, HistoryIndex};
 pub use input::TxInput;
 pub use page::Page;
 pub use query::{hash_from_hex, ChainQuery};
+pub use receipt_check::{validate_block_receipts, validate_with_extensions};
 
 pub fn now() -> sys::Ret<u64> {
     std::time::SystemTime::now()

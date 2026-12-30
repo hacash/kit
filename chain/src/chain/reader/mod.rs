@@ -61,6 +61,23 @@ impl<C: ChainConfig> Chain<C> {
 }
 
 impl<C: ChainConfig> ChainReader<C> {
+    /// Clones share the same live tree. Chain ID or height alone is insufficient.
+    pub fn same_tree(&self, other: &Self) -> bool {
+        matches!((&self.tree, &other.tree), (Some(a), Some(b)) if Arc::ptr_eq(a,b))
+    }
+
+    pub fn owns_view(&self, head: &crate::ForkRead<'_, C::Engine>) -> bool {
+        self.tree.as_ref().is_some_and(|tree| head.belongs_to(tree))
+    }
+
+    pub fn open_history_cache(&self) -> Ret<Option<Box<dyn sys::kv::StateDB>>> {
+        self.codec.engine.storage().open_history_cache()
+    }
+
+    pub fn receipt_revision(&self) -> Ret<([u8; 16], u64)> {
+        self.codec.engine.storage().receipt_revision()
+    }
+
     pub fn precheck_at(&self, tx: &ChainTx<C>, height: u64) -> Ret<TxPrecheck> {
         if matches!(tx.tx(), Transaction::Prelude(_)) {
             return Err(errc(
@@ -115,10 +132,7 @@ impl<C: ChainConfig> ChainReader<C> {
         self.live()?.read_head(|head| {
             read(
                 head,
-                &SnapshotReader::new(
-                    head.snapshot(),
-                    self.codec.engine.decode_context(),
-                ),
+                &SnapshotReader::new(head.snapshot(), self.codec.engine.decode_context()),
             )
         })
     }

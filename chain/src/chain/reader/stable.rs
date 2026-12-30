@@ -71,12 +71,52 @@ impl<C: ChainConfig> StableBlocks<'_, C> {
         Ok(Some(block))
     }
 
+    /// Historical rewrites invalidate derived caches even when chain hashes agree.
+    pub fn receipt_revision(&self) -> Ret<([u8; 16], u64)> {
+        self.reader.codec.engine.storage().receipt_revision()
+    }
+
+    /// Stream one namespace from the pinned stable state without collecting rows.
+    pub fn visit_prefix(
+        &self,
+        prefix: &[u8],
+        mut visit: impl FnMut(&[u8], &[u8]) -> sys::Rerr,
+    ) -> sys::Rerr {
+        self.reader
+            .codec
+            .engine
+            .storage()
+            .visit_stable_prefix(self.snapshot(), prefix, &mut visit)
+    }
+
+    /// A rolling window can expire while a consumer waits for another publication.
+    pub fn receipt_keep_blocks(&self) -> u64 {
+        self.reader.receipt_config().map_or(0, |c| c.keep_blocks)
+    }
+
     /// Configured inclusive retention boundary for derived receipt projections.
     /// Individual receipts can still be absent inside this window.
     pub fn receipt_pruned_through(&self) -> u64 {
-        self.reader.receipt_config()
-            .filter(|config| config.keep_blocks != 0)
-            .map_or(0, |config| self.tip.height.saturating_sub(config.keep_blocks))
+        match self.receipt_keep_blocks() {
+            0 => 0,
+            keep => self.tip.height.saturating_sub(keep),
+        }
+    }
+
+    /// Reject a newly expired height against an older published anchor.
+    /// Explicit pruning and gaps in collection are independent of this window.
+    pub fn check_receipt_window(&self, height: u64) -> sys::Rerr {
+        let keep = self.receipt_keep_blocks();
+        if keep != 0 && height > self.receipt_pruned_through() {
+            let stored = self.reader.codec.engine.storage().checkpoint().height();
+            if height <= stored.saturating_sub(keep) {
+                return Err(errc(
+                    crate::codes::READ_ROOT_CHANGED,
+                    "receipt retention advanced past the stable view",
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn receipts(&self, height: u64) -> Ret<Option<Arc<::engine::receipts::BlockReceipts>>> {

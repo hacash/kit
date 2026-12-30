@@ -10,7 +10,8 @@ use base::tx_view::ExecMode;
 use field::Hash;
 #[cfg(feature = "execute")]
 pub use protocol::receipt::{
-    EventData, TexValue, DEFAULT_FEATURES, FEE, GAS_FEE, REWARD, TEX, TRANSFER,
+    EventData, TexValue, DEFAULT_FEATURES, FEE, FEE_CREDIT, FEE_PAID, GAS_FEE, GAS_FEE_KIND,
+    REWARD, REWARD_KIND, TEX, TRANSFER,
 };
 
 use crate::state::{SnapshotId, StateSnapshot, VersionStep};
@@ -101,6 +102,22 @@ impl BlockReceipts {
         bytes
     }
 
+    /// Selection spans versions, including opaque producers.
+    pub fn validate_selection(&self) -> sys::Rerr {
+        let mut events = self
+            .transactions
+            .iter()
+            .flat_map(|t| t.events.iter())
+            .chain(&self.block_events);
+        if events.any(|e| !self.features.contains(e.kind.selector())) {
+            return Err(sys::errc(
+                crate::codes::STORAGE_CORRUPT,
+                "receipt event outside selection",
+            ));
+        }
+        Ok(())
+    }
+
     /// Never persist a record whose transaction metadata would be lost in V3.
     pub(crate) fn storage_bytes(&self) -> sys::Ret<Vec<u8>> {
         let gas = self.features.any(GAS);
@@ -109,10 +126,19 @@ impl BlockReceipts {
         }) {
             return Err(invalid_receipts());
         }
+        self.validate_selection()?;
         Ok(self.encode())
     }
 
-    pub fn decode(mut bytes: &[u8]) -> sys::Ret<Self> {
+    pub fn decode(bytes: &[u8]) -> sys::Ret<Self> {
+        let record = Self::decode_envelope(bytes)?;
+        record.validate_selection()?;
+        Ok(record)
+    }
+
+    // Startup may verify a legacy V3 anchor without publishing its events.
+    // All normal reads and new writes still require a consistent selection.
+    pub(crate) fn decode_envelope(mut bytes: &[u8]) -> sys::Ret<Self> {
         let (prefix, tail) = bytes.split_at_checked(33).ok_or_else(invalid_receipts)?;
         if prefix[0] != FORMAT_VERSION {
             return Err(sys::errc(
@@ -159,12 +185,13 @@ impl BlockReceipts {
         if !bytes.is_empty() {
             return Err(invalid_receipts());
         }
-        Ok(Self {
+        let record = Self {
             block_hash,
             features,
             transactions,
             block_events,
-        })
+        };
+        Ok(record)
     }
 }
 

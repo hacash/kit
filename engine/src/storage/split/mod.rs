@@ -1,7 +1,7 @@
 //! Publishes one state generation after all its new bodies have been written.
 //! The block and state databases determine their crash-durability guarantees.
 
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 
 use field::Hash;
 use sys::{errc, Rerr, Ret};
@@ -32,11 +32,14 @@ const STATE: u8 = 2;
 
 type Rows<V> = Vec<(Vec<u8>, Option<V>)>;
 
+type CacheFactory = Box<dyn Fn() -> Ret<Box<dyn StateDB>> + Send + Sync>;
+
 /// Combines independent block and state databases into one Engine storage.
 /// Owns both database writers exclusively. Readers keep their old state
 /// snapshot alive across writes. Reopen both databases after any ambiguous
 /// write or failure taking the snapshot of a just-written generation.
 pub struct SplitStorage {
+    history_cache: Option<CacheFactory>,
     block: Box<dyn BlockDB>,
     receipt_config: Option<ReceiptConfig>,
     receipts: Option<Box<dyn ReceiptStore>>,
@@ -47,16 +50,61 @@ pub struct SplitStorage {
     frozen: Mutex<bool>,
     // A committed receipt is immutable except for pruning and log removal.
     // Writers take frozen first, then this lock only around destructive changes.
-    receipt_view: RwLock<()>,
+    // The prune floor belongs to this view, not to a published snapshot.
+    receipt_view: RwLock<ReceiptView>,
     published: RwLock<Option<Arc<SplitSnapshot>>>,
+}
+
+// Both values belong to the receipt writer generation. Uncertain writes
+// invalidate the affected value before touching storage, just like success.
+#[derive(Default)]
+struct ReceiptView {
+    floor: OnceLock<u64>,
+    revision: OnceLock<[u8; 16]>,
+}
+
+impl ReceiptView {
+    fn floor(&self, store: &dyn ReceiptStore) -> Ret<u64> {
+        if let Some(&floor) = self.floor.get() {
+            return Ok(floor);
+        }
+        let floor = store.pruned_before()?;
+        let _ = self.floor.set(floor);
+        Ok(floor)
+    }
+
+    fn revision(&self, store: &dyn ReceiptStore) -> Ret<[u8; 16]> {
+        if let Some(&revision) = self.revision.get() {
+            return Ok(revision);
+        }
+        let revision = store.revision()?;
+        let _ = self.revision.set(revision);
+        Ok(revision)
+    }
 }
 
 #[derive(Clone)]
 struct SplitSnapshot {
     db: Arc<dyn DBRead>,
+    coverage: OnceLock<Coverage>,
     owner: Arc<()>,
     checkpoint: Checkpoint,
     marker: Arc<[u8]>,
+}
+
+impl SplitSnapshot {
+    fn covers(&self, height: u64) -> Ret<bool> {
+        if let Some(coverage) = self.coverage.get() {
+            return Ok(coverage.contains(height));
+        }
+        let coverage = Coverage::decode(self.db.get(COVERAGE)?)?;
+        let hit = coverage.contains(height);
+        // Only retain small, successfully decoded maps on this immutable generation.
+        if coverage.ranges().len() <= 64 {
+            let _ = self.coverage.set(coverage);
+        }
+        Ok(hit)
+    }
 }
 
 impl SplitStorage {
@@ -161,6 +209,7 @@ impl SplitStorage {
                 }
                 Some(Arc::new(SplitSnapshot {
                     db,
+                    coverage: OnceLock::new(),
                     owner: Arc::clone(&owner),
                     checkpoint,
                     marker: Arc::from(marker),
@@ -215,10 +264,7 @@ impl SplitStorage {
                                 .map(|s| s.checkpoint.hash())
                         })
                         .ok_or_else(|| corrupt("missing canonical hash for receipt"))?;
-                    let record = store
-                        .load_receipt(h)?
-                        .ok_or_else(|| corrupt("missing committed receipt"))?;
-                    validate_receipt(record, &hash)?;
+                    store.verify_anchor(h, &hash)?;
                 }
             }
             if let Some(config) = receipt_config.as_ref().filter(|c| c.keep_blocks != 0) {
@@ -228,15 +274,24 @@ impl SplitStorage {
             return Err(corrupt("committed receipt database is missing"));
         }
         Ok(Arc::new(Self {
+            history_cache: None,
             block,
             state,
             receipt_config,
             receipts,
             owner,
             frozen: Mutex::new(false),
-            receipt_view: RwLock::new(()),
+            receipt_view: RwLock::default(),
             published: RwLock::new(published),
         }))
+    }
+
+    /// Installed only by the host before sharing the newly opened storage.
+    pub fn set_history_cache(
+        &mut self,
+        open: impl Fn() -> Ret<Box<dyn StateDB>> + Send + Sync + 'static,
+    ) {
+        self.history_cache = Some(Box::new(open));
     }
 
     fn current(&self) -> Option<Arc<SplitSnapshot>> {
@@ -266,6 +321,7 @@ impl SplitStorage {
     fn committed_receipt(
         &self,
         current: Option<&SplitSnapshot>,
+        view: &ReceiptView,
         height: u64,
         hash: &Hash,
     ) -> Ret<Option<(&dyn ReceiptStore, Arc<BlockReceipts>)>> {
@@ -280,15 +336,14 @@ impl SplitStorage {
         {
             return Ok(None);
         }
-        let coverage = Coverage::decode(current.db.get(COVERAGE)?)?;
-        if !coverage.contains(height) {
+        if !current.covers(height)? {
             return Ok(None);
         }
         let store = self
             .receipts
             .as_deref()
             .ok_or_else(|| corrupt("committed receipt database is missing"))?;
-        if height < store.pruned_before()? {
+        if height < view.floor(store)? {
             return Ok(None);
         }
         let record = store

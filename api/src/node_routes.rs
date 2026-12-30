@@ -24,6 +24,8 @@ struct NodeStatus {
     block_target_seconds: u64,
     peers: usize,
     sync: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sync_target: Option<u64>,
     production_allowed: bool,
     receipt: Value,
     max_size: usize,
@@ -108,6 +110,7 @@ pub fn status<C, N, X: ExtensionObject>(
                 block_target_seconds: target_seconds,
                 peers: peers(),
                 sync,
+                sync_target: status_info.sync_target,
                 production_allowed: status_info.production_allowed,
                 receipt: events.status(status.reader().receipt_config()),
                 max_size,

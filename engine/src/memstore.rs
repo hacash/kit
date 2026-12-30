@@ -88,6 +88,8 @@ struct Inner {
     meta: Metadata,
     receipts: BTreeMap<u64, StoredReceipt>,
     bodies: BTreeMap<Hash, (u64, Bytes)>,
+    revision: [u8; 16],
+    receipt_floor: u64,
     history_floor: u64,
     retained: Option<u64>,
 }
@@ -105,6 +107,7 @@ impl Inner {
     }
 
     fn prune_receipts(&mut self, before: u64) {
+        self.receipt_floor = self.receipt_floor.max(before.saturating_sub(1));
         while self
             .receipts
             .first_key_value()
@@ -190,7 +193,10 @@ impl MemStorage {
 impl Default for MemStorage {
     fn default() -> Self {
         MemStorage {
-            inner: RwLock::default(),
+            inner: RwLock::new(Inner {
+                revision: crate::storage::receipts::new_revision(),
+                ..Inner::default()
+            }),
             history_blocks: 0,
             receipt_config: None,
         }
@@ -200,6 +206,11 @@ impl Default for MemStorage {
 impl Storage for MemStorage {
     fn receipt_config(&self) -> Option<ReceiptConfig> {
         self.receipt_config.clone()
+    }
+
+    fn receipt_revision(&self) -> Ret<([u8; 16], u64)> {
+        let inner = self.inner.read().expect("mem storage lock");
+        Ok((inner.revision, inner.receipt_floor))
     }
 
     fn load_receipts(&self, height: u64, hash: &Hash) -> Ret<Option<Arc<BlockReceipts>>> {
@@ -213,10 +224,12 @@ impl Storage for MemStorage {
     }
 
     fn prune_receipts(&self, before: u64) -> Rerr {
-        self.inner
-            .write()
-            .expect("mem storage lock")
-            .prune_receipts(before);
+        let mut inner = self.inner.write().expect("mem storage lock");
+        let tip = inner
+            .generation
+            .as_ref()
+            .map_or(0, |g| g.checkpoint.height());
+        inner.prune_receipts(before.min(tip.saturating_add(1)));
         Ok(())
     }
 
@@ -234,6 +247,7 @@ impl Storage for MemStorage {
             return Ok(0);
         };
         *record = StoredReceipt::new(&updated)?;
+        inner.revision = crate::storage::receipts::new_revision();
         Ok(removed)
     }
 

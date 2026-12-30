@@ -57,6 +57,7 @@ impl SplitStorage {
         })?;
         let next = Arc::new(SplitSnapshot {
             db,
+            coverage: Default::default(),
             owner: Arc::clone(&self.owner),
             checkpoint,
             marker,
@@ -64,7 +65,12 @@ impl SplitStorage {
         // Exclude receipt readers only for publication followed by automatic
         // pruning. Never expose the new checkpoint with an obsolete prune floor.
         let prune = self.receipts.as_deref().zip(prune_before);
-        let _view = prune.map(|_| self.receipt_view.write().unwrap_or_else(|e| e.into_inner()));
+        let _view = prune.map(|_| {
+            let mut view = self.receipt_view.write().unwrap_or_else(|e| e.into_inner());
+            // Invalidate before the first deletion, including partial failures.
+            view.floor.take();
+            view
+        });
         *self.published.write().expect("split publication lock") = Some(Arc::clone(&next));
         if let Some((store, before)) = prune {
             store.prune_before(before).map_err(|error| {

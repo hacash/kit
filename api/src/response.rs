@@ -10,11 +10,16 @@ pub(super) const POLICY: ResponsePolicy = ResponsePolicy {
 };
 
 fn failure(e: &sys::Error, retry: bool) -> Value {
+    if e.is("history_index_building") {
+        return json!({"ret":2,"code":"history_index_building","retry":true,"err":e.to_string()});
+    }
     let mut v = json!({"ret":1,"err":e.to_string()});
     // Application classes live in Error's additional class slot. Expose only
     // our documented API classes, keeping the original protocol class otherwise.
     let public = [
         "transaction_not_found",
+        "receipt_corrupt",
+        "history_index_failed",
         "invalid_parameter",
         "invalid_selector",
         "cursor_invalidated",
@@ -45,11 +50,17 @@ fn status(v: &mut Value) -> S {
     match (v["ret"].as_u64(), v["code"].as_str(), v["status"].as_str()) {
         (Some(2), _, Some("unknown" | "deferred")) => S::ACCEPTED,
         (Some(2), _, _) => S::SERVICE_UNAVAILABLE,
+        (Some(1), Some("receipt_corrupt" | "history_index_failed"), _) => S::INTERNAL_SERVER_ERROR,
         (Some(1), Some("transaction_not_found" | "not_found"), _) => S::NOT_FOUND,
         (
             Some(1),
             Some(
-                "cursor_invalidated" | "stale" | "side_branch" | "already_known" | "pool_rejected",
+                "ambiguous_transaction"
+                | "cursor_invalidated"
+                | "stale"
+                | "side_branch"
+                | "already_known"
+                | "pool_rejected",
             ),
             _,
         ) => S::CONFLICT,

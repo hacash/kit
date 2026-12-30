@@ -86,6 +86,10 @@ impl<E: ExecutionConfig> ForkTree<E> {
 }
 
 impl<E: ExecutionConfig> ForkRead<'_, E> {
+    pub(crate) fn belongs_to(&self, tree: &ForkTree<E>) -> bool {
+        std::ptr::eq(self.tree, tree)
+    }
+
     pub fn tip(&self) -> ParentBind {
         self.branch.tip().bind()
     }
