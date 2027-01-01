@@ -72,6 +72,7 @@ impl<C: NetworkChain + ?Sized> Sync<C> {
 pub(super) struct Download<C: NetworkChain + ?Sized> {
     pub(super) source: SourceId,
     pub(super) remote_height: u64,
+    peer_name: Arc<str>,
     applied: ParentBind,
     inflight: BTreeMap<u64, (Span, Waiting<C>)>,
     ready: BTreeMap<u64, (u64, Received<C>)>,
@@ -164,13 +165,26 @@ where
         true
     }
 
+    fn peer_label(&self, source: SourceId) -> Arc<str> {
+        let name = self.transport.peer_name(source).unwrap_or_default();
+        let name = name.trim();
+        if name.is_empty() || name.chars().any(char::is_control) {
+            format!("peer {}", source.0).into()
+        } else {
+            name.into()
+        }
+    }
+
     pub(super) fn end_sync(&mut self, source: SourceId, reason: &str, penalize: bool) {
         if penalize {
             self.cool_peer(source);
         }
         if let Some(Sync::Download(dl)) = self.sync.as_mut() {
             if dl.executing.is_some() {
-                sync_log(format_args!("[Sync] peer={source:?} stopping: {reason}"));
+                sync_log(format_args!(
+                    "[Sync] Stopping download from {} ({reason})",
+                    dl.peer_name
+                ));
                 dl.abandoned = true;
                 dl.cancel.store(true, Ordering::Release);
                 dl.ready.clear();
@@ -183,8 +197,14 @@ where
                 return;
             }
         }
-        self.sync = None;
-        sync_log(format_args!("[Sync] peer={source:?} ended: {reason}"));
+        let name = match self.sync.take() {
+            Some(Sync::Download(dl)) => dl.peer_name,
+            _ => self.peer_label(source),
+        };
+        sync_log(format_args!(
+            "[Sync] Download from {} ended ({reason})",
+            name
+        ));
     }
 
     /// Intersect the advertised service with local memory and request limits.
@@ -223,12 +243,10 @@ where
         if applied.height >= remote_height {
             return;
         }
-        sync_log(format_args!(
-            "[Sync] peer={source:?} start={} target={remote_height}",
-            applied.height + 1
-        ));
+        let peer_name = self.peer_label(source);
         self.sync = Some(Sync::Download(Download {
             source,
+            peer_name,
             remote_height,
             applied,
             inflight: BTreeMap::new(),

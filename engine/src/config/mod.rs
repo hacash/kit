@@ -44,6 +44,11 @@ pub trait EngineConfig: ProtocolTypes + Send + Sync + 'static {
     /// [`crate::genesis::init_genesis`] on a fresh store. Empty is legal
     /// (genesis state may be produced purely by consensus rules).
     fn genesis_state_rows(&self) -> Ret<Vec<(Vec<u8>, Vec<u8>)>>;
+
+    /// Check immutable store options before recovery, rewind or block execution.
+    fn validate_state(&self, _state: &dyn crate::state::StateRead) -> sys::Rerr {
+        Ok(())
+    }
 }
 
 /// Implemented only by chains that can open an execution engine.

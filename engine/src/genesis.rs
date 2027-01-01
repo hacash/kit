@@ -79,9 +79,11 @@ pub(crate) fn parse_identity(raw: &[u8]) -> Ret<(u32, field::Hash)> {
 pub fn init_genesis<K: EngineConfig>(config: &K, storage: &dyn Storage) -> Ret<GenesisOutcome> {
     let genesis_hash = checked_genesis_hash(config, K::Hasher::HASH, &config.address_policy())?;
     let chain_id = config.chain_id();
-    initialize_or_verify(storage, chain_id, genesis_hash, || {
+    let outcome = initialize_or_verify(storage, chain_id, genesis_hash, || {
         config.genesis_state_rows()
-    })
+    })?;
+    config.validate_state(storage.durable_snapshot().as_ref())?;
+    Ok(outcome)
 }
 
 pub(crate) fn checked_genesis_hash<K: EngineConfig>(

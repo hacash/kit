@@ -40,6 +40,7 @@ struct State {
 }
 
 pub(crate) struct PeerBook {
+    pub(crate) quiet: bool,
     local: [u8; 16],
     discover: bool,
     backbone: usize,
@@ -59,6 +60,7 @@ impl PeerBook {
     ) -> Self {
         Self {
             local,
+            quiet: false,
             discover: config.find_nodes,
             backbone: config.backbone_peers,
             offshoot: config.offshoot_peers,
@@ -141,8 +143,23 @@ impl PeerBook {
             .any(|peer| peer.addr == addr)
     }
 
+    pub fn connection_counts(&self) -> (usize, usize) {
+        let state = self.state.lock().expect("peer table");
+        let public = state.peers.values().filter(|peer| peer.public).count();
+        (public, state.peers.len() - public)
+    }
+
     pub fn count(&self) -> usize {
         self.state.lock().expect("peer table").peers.len()
+    }
+
+    pub fn name(&self, id: ConnectionId) -> Option<String> {
+        self.state
+            .lock()
+            .expect("peer table")
+            .peers
+            .get(&id)
+            .map(|p| p.name.clone())
     }
 
     pub fn snapshot(&self) -> Vec<node::network::PeerInfo> {

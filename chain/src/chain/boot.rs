@@ -142,11 +142,26 @@ impl<C: ChainConfig> Chain<C> {
         let attempt = || -> Ret<Self> {
             let mut chain = open()?;
             let stored_tip = chain.engine.storage().canonical_tip()?;
+            let limit = options.rewind_to.or(options.height_max);
+            if let Some(target) = options.rewind_to {
+                if stored_tip.is_none_or(|tip| target > tip) {
+                    return Err(errc(
+                        "chain_rewind_target",
+                        "rewind target exceeds the stored chain height",
+                    ));
+                }
+            } else if let (Some(tip), Some(max)) = (stored_tip, limit) {
+                if tip > max {
+                    return Err(errc("chain_height_limit", format!(
+                        "stored height {tip} exceeds [chain].height_max={max}. Raise or remove the limit, or explicitly run --rewind-to {max} offline."
+                    )));
+                }
+            }
             if let Finality::External(anchor) = finality {
                 let tip = stored_tip.unwrap_or(0);
                 let root = chain.engine.durable_snapshot().bind();
                 if anchor.height < root.height
-                    || anchor.height > options.height_max.unwrap_or(tip).min(tip)
+                    || anchor.height > limit.unwrap_or(tip).min(tip)
                     || canonical_hash(
                         chain.engine.storage().as_ref(),
                         chain.engine.identity().1,
@@ -166,7 +181,7 @@ impl<C: ChainConfig> Chain<C> {
                 check_stopping(&stopping)?;
                 return Ok(chain);
             };
-            let target = options.height_max.map_or(tip, |limit| tip.min(limit));
+            let target = options.rewind_to.unwrap_or(tip);
             if target < tip {
                 notify(RecoveryProgress {
                     phase: RecoveryPhase::Rewind,

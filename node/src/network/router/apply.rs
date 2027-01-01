@@ -3,10 +3,9 @@ use std::sync::{
     mpsc::Receiver,
     Arc,
 };
-use std::time::{Duration, Instant};
 
 use chain::{sync::HeldBlock, ParentBind};
-use sys::{errc, Ret};
+use sys::{errc, Ret, ToHex};
 
 use super::{now, BlockObject, Inbox, NetworkChain, Node, NodeConfig, SourceId};
 use crate::network::Answer;
@@ -15,6 +14,7 @@ const SEGMENT: usize = 64;
 
 pub(super) struct Job<C: NetworkChain + ?Sized> {
     pub source: SourceId,
+    pub peer_name: Arc<str>,
     pub active: Arc<AtomicBool>,
     pub cancel: Arc<AtomicBool>,
     pub parent: ParentBind,
@@ -35,6 +35,7 @@ pub(super) fn run<N: NodeConfig>(
     node: &Node<N>,
     inbox: &Inbox<N::Chain>,
     jobs: Receiver<Job<N::Chain>>,
+    show_progress: bool,
 ) where
     N::Chain: NetworkChain,
 {
@@ -50,7 +51,13 @@ pub(super) fn run<N: NodeConfig>(
         // Keep production inhibited between the writer's execution segments.
         let applying = node.begin_network_apply();
         let executed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            execute(node, &job, &mut result, inbox.options.fast_sync)
+            execute(
+                node,
+                &job,
+                &mut result,
+                inbox.options.fast_sync,
+                show_progress,
+            )
         }));
         result.outcome = match executed {
             Ok(outcome) => outcome,
@@ -79,6 +86,7 @@ fn execute<N: NodeConfig>(
     job: &Job<N::Chain>,
     result: &mut ApplyResult,
     fast: bool,
+    show_progress: bool,
 ) -> Ret<Option<HeldBlock>>
 where
     N::Chain: NetworkChain,
@@ -89,8 +97,24 @@ where
     else {
         return Err(errc("node_sync_worker", "apply job is not a block range"));
     };
-    let mut logged = Instant::now();
+    let end = blocks.last().expect("range is nonempty").bind().height;
+    let start = job.parent.height + 1;
     let progress = sys::display::Progress::default();
+    // A new tip may arrive during insertion. Only the router commits the
+    // final percentage, using its latest target when the batch returns.
+    if show_progress {
+        if end == job.target {
+            progress.preview(format_args!(
+                "sync blocks from {} {start}...{end} inserting...",
+                job.peer_name
+            ));
+        } else {
+            progress.preview(format_args!(
+                "{}",
+                batch_message(&job.peer_name, start, end, job.target)
+            ));
+        }
+    }
     for segment in blocks.chunks(SEGMENT) {
         if !job.active.load(Ordering::Acquire)
             || job.cancel.load(Ordering::Acquire)
@@ -108,8 +132,11 @@ where
                 return Err(errc(
                     "node_sync_parent",
                     format!(
-                        "block {} {:?} does not extend downloaded parent {:?}",
-                        bind.height, bind.block_hash, expected
+                        "block {} {} does not extend downloaded parent {} {}",
+                        bind.height,
+                        bind.block_hash.to_hex(),
+                        expected.height,
+                        expected.block_hash.to_hex()
                     ),
                 ));
             }
@@ -136,20 +163,75 @@ where
             Some(held) => return Ok(Some(held)),
             None => result.applied = expected,
         }
-        let done = expected == blocks.last().expect("range is nonempty").bind();
-        if logged.elapsed() >= Duration::from_secs(1) || done {
-            match node.chain().head() {
-                Ok(head) => progress.update(
-                    done,
-                    format_args!(
-                        "[Sync] peer={:?} applied={} head={} target={}",
-                        job.source, expected.height, head.height, job.target
-                    ),
-                ),
-                Err(error) => node.report_runtime_error(&error),
-            }
-            logged = Instant::now();
-        }
     }
     Ok(None)
+}
+
+pub(super) struct BatchReport {
+    pub peer: Arc<str>,
+    pub start: u64,
+    pub end: u64,
+    pub target: u64,
+    pub flushed: bool,
+}
+
+impl BatchReport {
+    pub(super) fn print<N: NodeConfig>(&self, node: &Node<N>)
+    where
+        N::Chain: NetworkChain,
+    {
+        let status = node.status().ok();
+        let target = status
+            .and_then(|s| s.sync_target)
+            .unwrap_or(0)
+            .max(self.target);
+        let batch = batch_message(&self.peer, self.start, self.end, target);
+        if self.flushed
+            && self.end >= target
+            && status.is_some_and(|s| s.sync == crate::SyncStatus::Synced)
+            && node.chain().head().is_ok_and(|head| head.height >= target)
+        {
+            sys::display::line(&format!("{batch}ok.\nall blocks sync finished."));
+        } else {
+            sys::display::line(&format!("{batch}ok."));
+        }
+    }
+}
+
+fn batch_message(peer: &str, start: u64, end: u64, target: u64) -> String {
+    let percent = if end < target {
+        (end as f64 / target as f64 * 100.0).min(99.99)
+    } else {
+        100.0
+    };
+    format!("sync blocks from {peer} {start}...{end}({percent:.2}%) inserting...")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_last_batch_reaches_one_hundred_percent() {
+        assert_eq!(
+            batch_message("local_1", 806204, 813425, 813426),
+            "sync blocks from local_1 806204...813425(99.99%) inserting..."
+        );
+        assert_eq!(
+            batch_message("local_1", 813426, 813426, 813426),
+            "sync blocks from local_1 813426...813426(100.00%) inserting..."
+        );
+    }
+
+    #[test]
+    fn batch_progress_uses_end_height() {
+        assert_eq!(
+            batch_message("NodeA", 169001, 170000, 813400),
+            "sync blocks from NodeA 169001...170000(20.90%) inserting..."
+        );
+        assert_eq!(
+            batch_message("peer 3", 9, 9, 9),
+            "sync blocks from peer 3 9...9(100.00%) inserting..."
+        );
+    }
 }

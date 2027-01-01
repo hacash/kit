@@ -169,8 +169,11 @@ impl Database {
     }
 
     fn open_member(&self, directory: &Path, state: bool) -> Ret<Box<dyn StateDB>> {
+        // redb allocates an independent cache per file. Keep the large cache
+        // for random state lookups. Block and receipt archives mostly stream.
+        let small_cache = self.small_machine || (self.backend == Backend::Redb && !state);
         if !self.exists(directory)? {
-            self.initialize_member(directory)?;
+            self.initialize_member(directory, small_cache)?;
         }
         let existing = Self::member_backend(directory)?;
         if existing != self.backend {
@@ -203,7 +206,7 @@ impl Database {
             ));
         }
         check_entry(&expected, false)?;
-        let db = open_db(&path, self.backend, self.small_machine, false, self.sync)
+        let db = open_db(&path, self.backend, small_cache, false, self.sync)
             .map_err(|error| classify_state(state, error))?;
         Ok(Box::new(LockedDB {
             pins: state.then(Default::default),
@@ -213,7 +216,7 @@ impl Database {
         }))
     }
 
-    fn initialize_member(&self, directory: &Path) -> Rerr {
+    fn initialize_member(&self, directory: &Path, small_cache: bool) -> Rerr {
         let staging = tempfile::Builder::new()
             .prefix(".initializing-")
             .tempdir_in(&self.root)
@@ -222,13 +225,7 @@ impl Database {
             Backend::LevelDb => staging.path().to_owned(),
             Backend::Redb => staging.path().join("data.redb"),
         };
-        drop(open_db(
-            &path,
-            self.backend,
-            self.small_machine,
-            true,
-            self.sync,
-        )?);
+        drop(open_db(&path, self.backend, small_cache, true, self.sync)?);
         let marker = staging.path().join(".hacash-backend");
         let mut file = File::create(&marker).map_err(|e| path_error(&marker, e))?;
         writeln!(file, "{}", self.backend)

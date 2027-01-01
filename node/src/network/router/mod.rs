@@ -58,8 +58,8 @@ where
     recent_txs: gossip::RecentTransactions,
     send_apply: mpsc::SyncSender<apply::Job<N::Chain>>,
     held: Option<(SourceId, ParentBind, Instant, Instant)>,
-    last_status: Option<crate::SyncStatus>,
     progress_dirty: bool,
+    batch_report: Option<apply::BatchReport>,
     deferred: VecDeque<(SourceId, Inbound<N::Chain>)>,
 }
 
@@ -99,13 +99,6 @@ where
                 let usable = peer.capabilities.history.is_some();
                 Some((Arc::clone(&peer.active), peer.remote?, usable))
             }));
-        drop(progress);
-        if let Ok(status) = self.node.status() {
-            if self.last_status != Some(status.sync) {
-                sync_log(format_args!("[Sync] status={:?}", status.sync));
-                self.last_status = Some(status.sync);
-            }
-        }
     }
 
     fn read<T>(&self, result: sys::Ret<T>) -> Option<T> {
@@ -159,5 +152,5 @@ fn valid_blocks(
 }
 
 fn sync_log(args: std::fmt::Arguments<'_>) {
-    sys::display::error(args);
+    sys::display::warning(args);
 }

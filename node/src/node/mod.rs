@@ -132,6 +132,15 @@ impl<N: NodeConfig> Node<N> {
         }
     }
 
+    pub(crate) fn report_block_error(&self, height: u64, error: &Error) {
+        if !is_runtime_error(error)
+            && !chain::codes::is_read_race(error)
+            && !error.is("node_stopping")
+        {
+            sys::display::warning(format_args!("[Block] Cannot insert {height}: {error}"));
+        }
+    }
+
     pub(crate) fn report_runtime_error(&self, error: &Error) {
         if is_runtime_error(error) {
             self.report_failure(error.clone());
@@ -164,13 +173,14 @@ where
         if self.failed() {
             return;
         }
+        let mut pool_error = false;
         let result: Rerr = (|| {
             let live = live && self.network_applies.load(Ordering::Acquire) == 0;
             let head = self.chain.checkpointed_head_position()?;
             let changes = self.head_changes.get_or_init(HeadChanges::default);
             let changed = changes.publish(head);
             let maintained = match &self.pool_update {
-                Some(update) => update(now)?,
+                Some(update) => update(now).inspect_err(|_| pool_error = true)?,
                 None => Some(head),
             };
             if live
@@ -187,7 +197,11 @@ where
             if is_runtime_error(&error) {
                 self.report_failure(error);
             } else if !chain::codes::is_read_race(&error) {
-                sys::notice!("[Node] head maintenance: {error}");
+                if pool_error {
+                    sys::display::warning(format_args!("[TxPool] Maintenance failed: {error}"));
+                } else {
+                    sys::display::warning(format_args!("[Node] Head maintenance failed: {error}"));
+                }
             }
         }
     }

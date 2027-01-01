@@ -87,10 +87,21 @@ where
         };
         let mut delivery = runtime.spawn(workers::deliver(inbound, handler, shared.clone(), queue));
         let (stop, stop_rx) = async_channel::bounded(1);
-        sys::notice!(
-            "[P2P] started: listener={local:?}, outbound={outbound}, sync_window={window}, sync_max_blocks={}, sync_max_bytes={}",
-            config.sync_max_blocks, config.sync_max_bytes
-        );
+        let quiet = peers.quiet;
+        if !quiet {
+            let listen = local.map_or_else(|| "off".to_owned(), |addr| addr.to_string());
+            let dialing = if outbound { "on" } else { "off" };
+            let bytes = config.sync_max_bytes;
+            let limit = if bytes.is_multiple_of(1024 * 1024) {
+                format!("{} MiB", bytes / (1024 * 1024))
+            } else {
+                format!("{bytes} bytes")
+            };
+            sys::display::line(&format!(
+            "[P2P] Listener {listen} | outbound {dialing}\n[Sync] Window {window} | up to {} blocks or {limit} per batch",
+            config.sync_max_blocks
+        ));
+        }
         let supervisor_stop = stop.clone();
         let service_shared = shared.clone();
         let join = runtime.clone().spawn(async move {
@@ -160,7 +171,7 @@ where
             let worker_result = runtime.spawn_blocking(move || worker.shutdown())
                 .await
                 .map_err(|e| failure("P2P node shutdown", e))?;
-            sys::notice!("[P2P] stopped");
+            if !quiet { sys::display::line("[P2P] stopped"); }
             result
                 .and(transport_result)
                 .and(delivery_result)

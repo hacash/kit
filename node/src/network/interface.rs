@@ -25,6 +25,15 @@ pub trait Message: Send + Sync + Sized {
 /// matching Status. Mark a recipient as informed after queue admission. A ban
 /// must survive a new source ID.
 pub trait Network<C: MessageTypes + ?Sized>: Send + Sync {
+    /// Whether this transport wants routine block download progress.
+    fn show_sync_progress(&self) -> bool {
+        true
+    }
+
+    /// Optional display name supplied by the remote peer.
+    fn peer_name(&self, _source: SourceId) -> Option<String> {
+        None
+    }
     fn send(&self, to: SourceId, notice: Arc<Notice<C>>) -> Result<(), SendError>;
     fn broadcast(&self, notice: Broadcast<C>);
     /// Start immediately. Full means the transport accepted no request.

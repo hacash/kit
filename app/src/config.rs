@@ -39,29 +39,30 @@ pub struct RuntimeConfig {
 }
 
 impl Config {
-    /// Read and validate common settings. Relative configuration paths resolve
-    /// beside the executable, while relative data directories retain their
-    /// working-directory-relative meaning.
+    /// Read and validate common settings. All relative paths resolve beside the executable.
     pub fn load(args: &Args, names: ConfigNames<'_>) -> Ret<Self> {
         Self::load_with(args, names, |_, _| Ok(())).map(|(config, ())| config)
     }
 
-    /// Read common and host-provided settings before reporting unused sections.
+    /// Read common and host-provided settings and reject unused sections.
     pub fn load_with<T>(
         args: &Args,
         names: ConfigNames<'_>,
         parse: impl FnOnce(&mut Ini<'_>, &mut Vec<String>) -> Ret<T>,
     ) -> Ret<(Self, T)> {
         let path = args.config.as_deref().unwrap_or(names.file);
-        let executable = std::env::current_exe().ok();
-        let source = resolve_config_path(path, executable.as_deref());
+        let source = sys::ini::executable_path(path)?;
         let text = std::fs::read_to_string(&source)
             .map_err(|err| Error::fault(format!("read config {}: {err}", source.display())))?;
-        let mut ini = Ini::parse(&text)?;
+        let context = |mut e: sys::Error| {
+            e.msg = format!("{}: {}", source.display(), e.msg);
+            e
+        };
+        let mut ini = Ini::parse(&text).map_err(&context)?;
         let mut warnings = Vec::new();
-        let mut storage = storage(ini.take("database"))?;
-        let runtime = runtime(ini.take("runtime"), &mut warnings)?;
-        let extra = parse(&mut ini, &mut warnings)?;
+        let mut storage = storage(ini.take("database")).map_err(&context)?;
+        let runtime = runtime(ini.take("runtime"), &mut warnings).map_err(&context)?;
+        let extra = parse(&mut ini, &mut warnings).map_err(&context)?;
         storage.data_dir = args
             .data_dir
             .clone()
@@ -73,7 +74,8 @@ impl Config {
         if let Some(value) = std::env::var_os(names.sync_env) {
             storage.sync = boolean_env(names.sync_env, &value)?;
         }
-        ini.warn_unused(&mut warnings);
+        ini.finish().map_err(context)?;
+        storage.data_dir = sys::ini::executable_path(&storage.data_dir)?;
         Ok((
             Self {
                 storage,
@@ -108,7 +110,7 @@ impl fmt::Display for Supported<'_> {
         writeln!(f, "# Config file {:?}", config.source())?;
         writeln!(f, "# Validated settings")?;
         writeln!(f, "\n[database]")?;
-        writeln!(f, "data_dir = {:?}", config.storage.data_dir)?;
+        writeln!(f, "data_dir = \"{}\"", config.storage.data_dir.display())?;
         if let Some(backend) = self.1 {
             writeln!(f, "backend = {backend}")?;
         }
@@ -124,26 +126,11 @@ impl fmt::Display for Supported<'_> {
     }
 }
 
-fn resolve_config_path(path: &Path, executable: Option<&Path>) -> PathBuf {
-    if path.is_absolute() {
-        return path.to_owned();
-    }
-    executable
-        .and_then(Path::parent)
-        .map_or_else(|| path.to_owned(), |base| base.join(path))
-}
-
 fn boolean_env(name: &str, value: &OsStr) -> Ret<bool> {
-    match value
-        .to_str()
-        .map(|value| value.trim().to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("1" | "true" | "yes" | "on") => Ok(true),
-        Some("0" | "false" | "no" | "off") => Ok(false),
-        _ => Err(errf!(
-            "{name} must be 1 or 0, true or false, yes or no, or on or off"
-        )),
+    match value.to_str() {
+        Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        _ => Err(errf!("{name} must be true or false")),
     }
 }
 
@@ -153,8 +140,8 @@ fn storage(mut database: Section<'_>) -> Ret<StorageConfig> {
     let config = StorageConfig {
         data_dir: data_dir.into(),
         backend,
-        small_machine: database.flag("small_machine", false)?,
-        sync: database.flag("sync", false)?,
+        small_machine: database.flag("small_machine")?,
+        sync: database.flag("sync")?,
     };
     database.finish()?;
     Ok(config)

@@ -90,6 +90,14 @@ impl<C: ChainConfig + 'static, X: WireExtension> Shared<C, X> {
 }
 
 impl<C: ChainConfig + 'static, X: WireExtension> Network<LocalChain<C, X>> for Shared<C, X> {
+    fn show_sync_progress(&self) -> bool {
+        !self.peers.quiet
+    }
+
+    fn peer_name(&self, source: SourceId) -> Option<String> {
+        self.peers.name(ConnectionId::from_raw(source.0))
+    }
+
     fn send(&self, to: SourceId, notice: Arc<Notice<LocalChain<C, X>>>) -> Result<(), SendError> {
         let id = ConnectionId::from_raw(to.0);
         let binding = self.binding(id).ok_or(SendError::Disconnected)?;

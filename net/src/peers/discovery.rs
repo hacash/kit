@@ -184,7 +184,7 @@ impl PeerBook {
         }
         let tmp = file.with_extension("nodes.tmp");
         if let Err(error) = std::fs::write(&tmp, data).and_then(|()| std::fs::rename(&tmp, file)) {
-            sys::notice!("[P2P] stable.nodes update failed: {error}");
+            sys::display::warning(format_args!("[P2P] stable.nodes update failed: {error}"));
         }
     }
 }

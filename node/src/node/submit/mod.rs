@@ -121,6 +121,7 @@ where
         network: Option<&BlockAnnouncements<LocalChain<C, X>>>,
     ) -> Ret<(SubmitOutcome, Announcement)> {
         let _hold = self.chain.hold_write()?;
+        let height = block.bind().height;
         let result = self.chain.writer().and_then(|mut chain| {
             let outcome = chain.submit_network_block(&block, now)?;
             let relay = match &outcome {
@@ -133,7 +134,9 @@ where
             };
             Ok((outcome, relay))
         });
-        let (outcome, relay) = self.finish_write(result, now, true)?;
+        let (outcome, relay) = self
+            .finish_write(result, now, true)
+            .inspect_err(|error| self.report_block_error(height, error))?;
         let announcement = network
             .zip(relay)
             .map_or(Announcement::NoNetwork, |(network, block)| {

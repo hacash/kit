@@ -128,12 +128,19 @@ where
                 self.retry_children(bind.block_hash);
             }
             Ok(SubmitOutcome::AlreadyKnown(_)) => self.retry_children(bind.block_hash),
-            Ok(SubmitOutcome::Deferred(_)) => {}
+            Ok(SubmitOutcome::Deferred(d)) => sys::display::warning(format_args!(
+                "[Block] Deferred {}: {}",
+                block.bind().height,
+                d.reason
+            )),
             Err(error) if error.is("chain_parent_missing") => {
                 drop(inbound);
                 self.hold_announcement(source, message, bind.height);
             }
-            Err(error) => self.node.report_runtime_error(&error),
+            Err(error) => {
+                self.node.report_runtime_error(&error);
+                self.node.report_block_error(block.bind().height, &error);
+            }
         }
     }
 
@@ -175,11 +182,18 @@ where
                 ready.push_back(hash);
             }
             Ok(SubmitOutcome::AlreadyKnown(_)) => ready.push_back(hash),
-            Ok(SubmitOutcome::Deferred(_)) => {}
+            Ok(SubmitOutcome::Deferred(d)) => sys::display::warning(format_args!(
+                "[Block] Deferred {}: {}",
+                block.bind().height,
+                d.reason
+            )),
             Err(error) if error.is("chain_parent_missing") => {
                 self.orphans.insert(orphan.message);
             }
-            Err(error) => self.node.report_runtime_error(&error),
+            Err(error) => {
+                self.node.report_runtime_error(&error);
+                self.node.report_block_error(block.bind().height, &error);
+            }
         }
     }
 

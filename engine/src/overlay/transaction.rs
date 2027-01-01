@@ -65,7 +65,7 @@ where
             TransactionView::Prelude(t0) => {
                 // §8.7: the prelude credits its reward to its address (the
                 // leaf's TxExec body).
-                t0.execute(session.ledger_mut())
+                t0.execute(session.ledger_mut()).map_err(Error::into_fault)
             }
             TransactionView::Standard(tx) => {
                 if fast {

@@ -42,9 +42,11 @@ where
         network: Option<&BlockAnnouncements<LocalChain<C, X>>>,
     ) -> Ret<ProductionOutcome> {
         let _hold = self.chain.hold_write()?;
+        let height = block.bind().height;
         let result = self.submit_produced(parent, block, now, network);
         if let Err(error) = &result {
             self.report_runtime_error(error);
+            self.report_block_error(height, error);
         }
         result
     }

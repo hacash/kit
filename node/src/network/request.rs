@@ -19,6 +19,23 @@ pub enum NetworkError {
     Undeliverable,
 }
 
+impl std::fmt::Display for RequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Transport(NetworkError::Disconnected) => "peer disconnected",
+            Self::Transport(NetworkError::Undeliverable) => "request could not be delivered",
+            Self::Remote(Failure::InvalidRequest) => "peer rejected invalid request",
+            Self::Remote(Failure::Unknown(code)) => return write!(f, "peer returned error {code}"),
+            Self::Remote(Failure::NotFound) => "peer did not find the requested data",
+            Self::Remote(Failure::Pruned) => "peer has pruned the requested data",
+            Self::Remote(Failure::Busy) => "peer busy",
+            Self::Remote(Failure::BudgetTooSmall) => "response size limit too small",
+            Self::Remote(Failure::BranchChanged) => "peer switched branches",
+            Self::Remote(Failure::Unsupported) => "peer does not support this request",
+        })
+    }
+}
+
 /// The adapter owns cancellation and any resources held while the call is live.
 pub type Pending<C> = Pin<Box<dyn Future<Output = Result<Response<C>, RequestError>> + Send>>;
 
@@ -62,5 +79,26 @@ impl<C: MessageTypes + ?Sized> ReplyOnce<C> {
 impl<C: MessageTypes + ?Sized> std::fmt::Debug for ReplyOnce<C> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("ReplyOnce")
+    }
+}
+
+#[cfg(test)]
+mod display_tests {
+    use super::*;
+
+    #[test]
+    fn request_failures_are_readable() {
+        assert_eq!(
+            RequestError::Remote(Failure::NotFound).to_string(),
+            "peer did not find the requested data"
+        );
+        assert_eq!(
+            RequestError::Remote(Failure::Unknown(77)).to_string(),
+            "peer returned error 77"
+        );
+        assert_eq!(
+            RequestError::Transport(NetworkError::Disconnected).to_string(),
+            "peer disconnected"
+        );
     }
 }

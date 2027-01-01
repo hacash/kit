@@ -179,7 +179,7 @@ where
         self.await_event = matches!(reason, RequestError::Remote(_));
         self.end_sync(
             source,
-            &format!("request failed: {reason:?}"),
+            &format!("request failed: {reason}"),
             !self.await_event,
         );
     }

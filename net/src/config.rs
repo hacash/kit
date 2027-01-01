@@ -87,6 +87,7 @@ impl Config {
         self.validate_values()?;
         self.validate_route(self.has_outbound(self.use_stable_nodes && data_dir.is_some()))?;
         Ok(ValidatedConfig {
+            quiet: false,
             config: self,
             data_dir: data_dir.map(Path::to_path_buf),
         })
@@ -144,11 +145,18 @@ impl Config {
 /// Statically validated P2P configuration for the chosen storage location.
 #[derive(Debug)]
 pub struct ValidatedConfig {
+    quiet: bool,
     config: Config,
     data_dir: Option<PathBuf>,
 }
 
 impl ValidatedConfig {
+    /// Silence routine network messages for this node only.
+    pub fn with_quiet(mut self, quiet: bool) -> Self {
+        self.quiet = quiet;
+        self
+    }
+
     pub fn config(&self) -> &Config {
         &self.config
     }
@@ -156,7 +164,11 @@ impl ValidatedConfig {
     /// Resolve the network configuration and load the stable-node cache before
     /// opening local chain storage. This does not write files or start workers.
     pub fn resolve(self) -> Ret<Option<NetworkPlan>> {
-        let Self { config, data_dir } = self;
+        let Self {
+            config,
+            data_dir,
+            quiet,
+        } = self;
         if !config.enable {
             return Ok(None);
         }
@@ -171,6 +183,7 @@ impl ValidatedConfig {
         let outbound = config.has_outbound(!seeds.is_empty());
         config.validate_route(outbound)?;
         Ok(Some(NetworkPlan {
+            quiet,
             config,
             data_dir,
             stable_file,
@@ -206,6 +219,7 @@ fn valid_boot_address(address: &str) -> bool {
 
 /// Resolved P2P configuration with the cached initial stable peers.
 pub struct NetworkPlan {
+    pub(super) quiet: bool,
     pub(super) config: Config,
     pub(super) data_dir: Option<PathBuf>,
     pub(super) stable_file: Option<PathBuf>,

@@ -79,6 +79,14 @@ pub fn register<C: ChainConfig + 'static>(routes: &mut Routes, r: ChainReader<C>
         // A ranking client must never combine balances from different generations.
         // Read the stable bind and the state through the same pinned snapshot.
         let render = |state: &dyn base::state::StateRead| -> Ret<Vec<Value>> {
+            if names
+                && coins.contains('d')
+                && state.get(base::corestate::DIAMOND_FORM_KEY)?.as_deref() == Some(&[0])
+            {
+                return Err(errf!(
+                    "diamond names unavailable: [chain].diamond_form is disabled"
+                ));
+            }
             let core = CoreStateRead::wrap(state);
             let mut metas = std::collections::HashMap::new();
             let mut list = Vec::new();

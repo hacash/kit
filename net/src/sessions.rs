@@ -32,6 +32,7 @@ pub(super) async fn run_sessions<C: ChainConfig + 'static, X: WireExtension>(
     let mut tick = runtime.sleep(Duration::ZERO).fuse();
     let stopped = stop.recv().fuse();
     futures::pin_mut!(stopped);
+    let mut next_summary = Instant::now() + Duration::from_secs(5);
     let mut discovery = Instant::now() - Duration::from_secs(60);
     let max_jobs = (config.backbone_peers + config.offshoot_peers).clamp(4, 64);
     loop {
@@ -84,6 +85,13 @@ pub(super) async fn run_sessions<C: ChainConfig + 'static, X: WireExtension>(
                     if idle >= Duration::from_secs(20 * 60) { shared.close(id); continue; }
                     if idle >= Duration::from_secs(5 * 60) { shared.control(id, 18); }
                     if find && backbone { shared.control(id, 20); }
+                }
+                if !shared.peers.quiet && Instant::now() >= next_summary {
+                    let (public, subnet) = shared.peers.connection_counts();
+                    sys::display::line(&format!(
+                        "[P2P] {public} public, {subnet} subnet, {} total", public + subnet
+                    ));
+                    next_summary = Instant::now() + Duration::from_secs(60);
                 }
                 let (dial_limit, mut candidates) = shared.peers.dial_candidates(&config.boot_nodes);
                 let available: HashSet<_> = candidates.iter().map(String::as_str).collect();
@@ -237,7 +245,6 @@ async fn register<C: ChainConfig + 'static, X: WireExtension>(
         for previous in previous {
             shared.close(previous);
         }
-        sys::notice!("[P2P] connected {peer_addr}");
         if version.listen_port != 0 {
             shared.control(id, 18);
         }

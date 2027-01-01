@@ -25,8 +25,10 @@ pub trait ChainConfig {
 /// Local runtime policies for chain recovery and live operation.
 #[derive(Clone, Copy, Debug)]
 pub struct ChainOptions {
-    /// Inclusive local limit. Boot truncates canonical history above it.
+    /// Inclusive limit for normal synchronization. Never authorizes a rewind.
     pub height_max: Option<u64>,
+    /// Explicit offline operation. Never populated from persistent settings.
+    pub rewind_to: Option<u64>,
     pub side_tree_capacity: usize,
     pub recent_blocks: bool,
     pub average_fee_purity: bool,
@@ -36,9 +38,10 @@ impl Default for ChainOptions {
     fn default() -> Self {
         Self {
             height_max: None,
+            rewind_to: None,
             side_tree_capacity: 256,
-            recent_blocks: true,
-            average_fee_purity: true,
+            recent_blocks: false,
+            average_fee_purity: false,
         }
     }
 }

@@ -29,6 +29,7 @@ impl NetworkPlan {
         N: NodeConfig<Chain = LocalChain<C, X>> + 'static,
     {
         let Self {
+            quiet,
             config,
             data_dir,
             stable_file,
@@ -63,7 +64,9 @@ impl NetworkPlan {
                     0
                 },
         };
-        let peers = Arc::new(PeerBook::new(key, &config, stable_file, seeds));
+        let mut peers = PeerBook::new(key, &config, stable_file, seeds);
+        peers.quiet = quiet;
+        let peers = Arc::new(peers);
         let max_connections = (config.backbone_peers + config.offshoot_peers).max(1) + 1;
         let window = config.effective_sync_window();
         let frame_bytes = transport::MAX_FRAME_BYTES + transport::FRAME_HEADER_SIZE;

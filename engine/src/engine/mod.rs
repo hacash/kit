@@ -71,6 +71,7 @@ impl<K: ExecutionConfig> Engine<K> {
         genesis::initialize_or_verify(storage.as_ref(), chain_id, genesis_hash, || {
             config.genesis_state_rows()
         })?;
+        config.validate_state(storage.durable_snapshot().as_ref())?;
 
         Ok(Arc::new(Engine {
             config,

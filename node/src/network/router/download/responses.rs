@@ -8,6 +8,7 @@ use super::{
 use crate::network::{Answer, BlockObject};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use sys::ToHex;
 
 impl<N: NodeConfig> Router<'_, N>
 where
@@ -103,6 +104,7 @@ where
                     end,
                 };
                 let job = apply::Job {
+                    peer_name: Arc::clone(&dl.peer_name),
                     source,
                     active: Arc::clone(&peer.active),
                     cancel: Arc::clone(&dl.cancel),
@@ -124,14 +126,13 @@ where
             if !self.flush_download() {
                 return;
             }
+            if let Some(batch) = &mut self.batch_report {
+                batch.flushed = true;
+            }
             if let Some(peer) = self.peers.get_mut(&source) {
                 peer.failures = 0;
                 peer.retry_at = None;
             }
-            sync_log(format_args!(
-                "[Sync] peer={source:?} completed target={}",
-                dl.applied.height
-            ));
             return;
         }
         let ok = self.refill(&mut dl);
@@ -152,9 +153,10 @@ where
         let source = dl.source;
         dl.executing = None;
         if dl.abandoned || result.cancelled {
-            if self.flush_download() {
+            if self.flush_download() && !dl.abandoned {
                 sync_log(format_args!(
-                    "[Sync] peer={source:?} ended: download cancelled"
+                    "[Sync] Download from {} cancelled",
+                    dl.peer_name
                 ));
             }
             return;
@@ -171,8 +173,11 @@ where
                 let retry = start.checked_add(delay).unwrap_or(check).max(check);
                 self.held = Some((source, head, check, retry));
                 sync_log(format_args!(
-                    "[Sync] peer={source:?} held block {} {:?}: {}",
-                    held.block.height, held.block.block_hash, held.deferral.reason
+                    "[Sync] Deferred block {} {} from {}: {}",
+                    held.block.height,
+                    held.block.block_hash.to_hex(),
+                    dl.peer_name,
+                    held.deferral.reason
                 ));
                 return;
             }
@@ -181,8 +186,11 @@ where
                 self.end_sync(
                     source,
                     &format!(
-                        "apply failed after {} {:?}, published={:?}: {error}",
-                        result.applied.height, result.applied.block_hash, result.published
+                        "apply failed after height {}, published height {}: {error}",
+                        result.applied.height,
+                        result
+                            .published
+                            .map_or_else(|| "unknown".into(), |head| head.height.to_string())
                     ),
                     true,
                 );
@@ -203,6 +211,13 @@ where
                     self.end_sync(source, "downloaded chain did not become canonical", true);
                     return;
                 }
+                self.batch_report = Some(apply::BatchReport {
+                    peer: Arc::clone(&dl.peer_name),
+                    start: result.parent.height + 1,
+                    end: dl.applied.height,
+                    target: dl.remote_height,
+                    flushed: false,
+                });
                 dl.last_progress = Instant::now();
             }
         }

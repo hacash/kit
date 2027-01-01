@@ -22,7 +22,8 @@ pub(in crate::network) fn run<N: NodeConfig>(
 {
     std::thread::scope(|scope| {
         let (send_apply, jobs) = mpsc::sync_channel(1);
-        scope.spawn(move || apply::run(node, inbox, jobs));
+        let show_progress = transport.show_sync_progress();
+        scope.spawn(move || apply::run(node, inbox, jobs, show_progress));
         let head_changes = match node.head_changes() {
             Ok(changes) => Some(changes),
             Err(error) => {
@@ -47,8 +48,8 @@ pub(in crate::network) fn run<N: NodeConfig>(
             recent_txs: Default::default(),
             send_apply,
             held: None,
-            last_status: None,
             progress_dirty: true,
+            batch_report: None,
             deferred: VecDeque::new(),
         };
         while !node.failed() {
@@ -128,6 +129,11 @@ pub(in crate::network) fn run<N: NodeConfig>(
                 node.head_updated(now(), true);
             }
             router.publish_progress();
+            // Finishing one peer may immediately start another download.
+            // Check the published network state after replanning and orphan replay.
+            if let Some(batch) = router.batch_report.take().filter(|_| show_progress) {
+                batch.print(node);
+            }
         }
         if let Some(Sync::Download(dl)) = router.sync.as_ref() {
             dl.cancel.store(true, Ordering::Release);
