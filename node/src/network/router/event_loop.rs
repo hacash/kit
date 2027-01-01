@@ -20,10 +20,11 @@ pub(in crate::network) fn run<N: NodeConfig>(
 ) where
     N::Chain: NetworkChain + 'static,
 {
-    std::thread::scope(|scope| {
+    let mut last_applied = None;
+    let show_progress = transport.show_sync_progress();
+    let interrupted = std::thread::scope(|scope| {
         let (send_apply, jobs) = mpsc::sync_channel(1);
-        let show_progress = transport.show_sync_progress();
-        scope.spawn(move || apply::run(node, inbox, jobs, show_progress));
+        scope.spawn(|| apply::run(node, inbox, jobs, show_progress, &mut last_applied));
         let head_changes = match node.head_changes() {
             Ok(changes) => Some(changes),
             Err(error) => {
@@ -137,10 +138,16 @@ pub(in crate::network) fn run<N: NodeConfig>(
         }
         if let Some(Sync::Download(dl)) = router.sync.as_ref() {
             dl.cancel.store(true, Ordering::Release);
+            return dl.interrupted();
         }
+        None
     });
     // The scoped apply worker has stopped, including any last in-flight segment.
     if let Err(error) = node.flush() {
         node.report_failure(error);
+    } else if show_progress && !node.failed() {
+        if let (Some(batch), Some(applied)) = (interrupted, last_applied) {
+            batch.print(node, applied);
+        }
     }
 }

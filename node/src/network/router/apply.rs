@@ -36,6 +36,7 @@ pub(super) fn run<N: NodeConfig>(
     inbox: &Inbox<N::Chain>,
     jobs: Receiver<Job<N::Chain>>,
     show_progress: bool,
+    last_applied: &mut Option<ParentBind>,
 ) where
     N::Chain: NetworkChain,
 {
@@ -74,6 +75,9 @@ pub(super) fn run<N: NodeConfig>(
             Ok(head) => result.published = Some(head),
             Err(error) => node.report_runtime_error(&error),
         }
+        // Shutdown can discard Work::Applied. The scoped caller reads this
+        // only after the worker joins and only for an unacknowledged batch.
+        *last_applied = Some(result.applied);
         drop(applying);
         // Release the inbound lease before handing control back to the router.
         drop(job);
@@ -198,18 +202,103 @@ impl BatchReport {
     }
 }
 
-fn batch_message(peer: &str, start: u64, end: u64, target: u64) -> String {
-    let percent = if end < target {
+pub(super) struct InterruptedBatch {
+    pub peer: Arc<str>,
+    pub start: u64,
+    pub target: u64,
+}
+
+impl InterruptedBatch {
+    pub(super) fn print<N: NodeConfig>(&self, node: &Node<N>, applied: ParentBind)
+    where
+        N::Chain: NetworkChain,
+    {
+        match node.chain().head() {
+            Ok(head) => sys::display::line(&self.message(head, applied)),
+            Err(error) => sys::notice!("[Sync] Cannot read final chain height: {error}"),
+        }
+    }
+
+    fn message(&self, head: ParentBind, applied: ParentBind) -> String {
+        // A competing branch may not have become canonical. Never attribute
+        // the existing head or an empty range to the interrupted download.
+        if head != applied || head.height < self.start {
+            return format!(
+                "sync blocks from {} stopped at chain height {}.",
+                self.peer, head.height
+            );
+        }
+        if head.height >= self.target {
+            return format!(
+                "sync blocks from {} {}...{} stopped.",
+                self.peer, self.start, head.height
+            );
+        }
+        let percent = batch_percent(head.height, self.target);
+        format!(
+            "sync blocks from {} {}...{}({percent:.2}%) stopped.",
+            self.peer, self.start, head.height
+        )
+    }
+}
+
+fn batch_percent(end: u64, target: u64) -> f64 {
+    if end < target {
         (end as f64 / target as f64 * 100.0).min(99.99)
     } else {
         100.0
-    };
+    }
+}
+
+fn batch_message(peer: &str, start: u64, end: u64, target: u64) -> String {
+    let percent = batch_percent(end, target);
     format!("sync blocks from {peer} {start}...{end}({percent:.2}%) inserting...")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stopped_batch_only_reports_a_confirmed_range() {
+        let batch = InterruptedBatch {
+            peer: "local_1".into(),
+            start: 101,
+            target: 200,
+        };
+        let head = ParentBind {
+            height: 164,
+            block_hash: [1; 32].into(),
+        };
+        assert_eq!(
+            batch.message(head, head),
+            "sync blocks from local_1 101...164(82.00%) stopped."
+        );
+        let tip = ParentBind {
+            height: 200,
+            ..head
+        };
+        assert_eq!(
+            batch.message(tip, tip),
+            "sync blocks from local_1 101...200 stopped."
+        );
+        let other = ParentBind {
+            block_hash: [2; 32].into(),
+            ..head
+        };
+        assert_eq!(
+            batch.message(head, other),
+            "sync blocks from local_1 stopped at chain height 164."
+        );
+        let parent = ParentBind {
+            height: 100,
+            ..head
+        };
+        assert_eq!(
+            batch.message(parent, parent),
+            "sync blocks from local_1 stopped at chain height 100."
+        );
+    }
 
     #[test]
     fn only_the_last_batch_reaches_one_hundred_percent() {

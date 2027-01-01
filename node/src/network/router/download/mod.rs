@@ -93,6 +93,16 @@ struct Span {
 }
 
 impl<C: NetworkChain + ?Sized> Download<C> {
+    pub(super) fn interrupted(&self) -> Option<apply::InterruptedBatch> {
+        self.executing
+            .filter(|_| !self.abandoned)
+            .map(|span| apply::InterruptedBatch {
+                peer: Arc::clone(&self.peer_name),
+                start: span.start,
+                target: self.remote_height,
+            })
+    }
+
     pub(super) fn poll_ready(
         &mut self,
         waker: &std::task::Waker,

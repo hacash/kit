@@ -151,16 +151,24 @@ where
             return;
         }
         let source = dl.source;
-        dl.executing = None;
         if dl.abandoned || result.cancelled {
-            if self.flush_download() && !dl.abandoned {
+            // Admission can close before the network inbox stops accepting results.
+            if !self.flush_download() || dl.abandoned || self.node.failed() {
+                return;
+            }
+            if !self.inbox.active(source) && !self.inbox.lock().stopped {
                 sync_log(format_args!(
                     "[Sync] Download from {} cancelled",
                     dl.peer_name
                 ));
+            } else if self.transport.show_sync_progress() {
+                if let Some(batch) = dl.interrupted() {
+                    batch.print(self.node, result.applied);
+                }
             }
             return;
         }
+        dl.executing = None;
         match result.outcome {
             Ok(Some(held)) => {
                 if !self.flush_download() {
