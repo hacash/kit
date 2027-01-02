@@ -9,6 +9,8 @@ use sys::kv::{DBRead, DBWrite, StateDB};
 use sys::{Rerr, Ret};
 
 mod native;
+#[cfg(target_os = "linux")]
+pub use native::configure_node_process;
 #[cfg(windows)]
 mod windows_path;
 

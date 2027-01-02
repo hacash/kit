@@ -22,6 +22,8 @@ mod storage;
 
 pub use backend::Backend;
 pub use engine::storage::StoredState;
+#[cfg(all(target_os = "linux", feature = "leveldb"))]
+pub use hacash_leveldb::configure_node_process;
 #[cfg(any(feature = "leveldb", feature = "redb"))]
 pub use persistent::{state_dir, with_existing_state, with_state_snapshot, Database};
 pub use storage::StoragePlan;

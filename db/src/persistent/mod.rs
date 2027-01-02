@@ -45,12 +45,53 @@ pub struct Database {
     receipt_config: Option<ReceiptConfig>,
     backend: Backend,
     small_machine: bool,
+    #[cfg(feature = "redb")]
+    cache: Option<CacheBudget>,
     sync: bool,
     lock: Arc<File>,
     operation: std::sync::Mutex<()>,
 }
 
+// Independent caches for state, block bodies, receipts and history. A None
+// budget preserves the original standalone node's backend defaults.
+#[cfg(feature = "redb")]
+#[derive(Clone, Copy)]
+struct CacheBudget {
+    state: usize,
+    archive: usize,
+}
+
+#[cfg(feature = "redb")]
+impl CacheBudget {
+    const SMALL: Self = Self {
+        state: 8 << 20,
+        archive: 2 << 20,
+    };
+    const INDEXER: Self = Self {
+        state: 32 << 20,
+        archive: 8 << 20,
+    };
+}
+
 impl Database {
+    #[cfg(feature = "redb")]
+    pub(crate) fn with_index_cache(mut self) -> Self {
+        self.cache.get_or_insert(CacheBudget::INDEXER);
+        self
+    }
+
+    fn open_member_db(&self, path: &Path, state: bool, create: bool) -> Ret<Box<dyn StateDB>> {
+        #[cfg(feature = "redb")]
+        if let (Backend::Redb, Some(cache)) = (self.backend, self.cache) {
+            let bytes = if state { cache.state } else { cache.archive };
+            return Ok(Box::new(crate::redb_backend::RedbDB::open_cached(
+                path, bytes, create, self.sync,
+            )?));
+        }
+        let small_cache = self.small_machine || (self.backend == Backend::Redb && !state);
+        open_db(path, self.backend, small_cache, create, self.sync)
+    }
+
     pub fn new(data_dir: &Path, backend: Backend, small_machine: bool, sync: bool) -> Ret<Self> {
         validate_persistent(data_dir, backend, true)?;
         let root = path::absolute(data_dir).map_err(|e| path_error(data_dir, e))?;
@@ -63,6 +104,8 @@ impl Database {
             receipt_config: None,
             backend,
             small_machine,
+            #[cfg(feature = "redb")]
+            cache: small_machine.then_some(CacheBudget::SMALL),
             sync,
             lock,
             operation: std::sync::Mutex::new(()),
@@ -169,11 +212,8 @@ impl Database {
     }
 
     fn open_member(&self, directory: &Path, state: bool) -> Ret<Box<dyn StateDB>> {
-        // redb allocates an independent cache per file. Keep the large cache
-        // for random state lookups. Block and receipt archives mostly stream.
-        let small_cache = self.small_machine || (self.backend == Backend::Redb && !state);
         if !self.exists(directory)? {
-            self.initialize_member(directory, small_cache)?;
+            self.initialize_member(directory, state)?;
         }
         let existing = Self::member_backend(directory)?;
         if existing != self.backend {
@@ -206,7 +246,8 @@ impl Database {
             ));
         }
         check_entry(&expected, false)?;
-        let db = open_db(&path, self.backend, small_cache, false, self.sync)
+        let db = self
+            .open_member_db(&path, state, false)
             .map_err(|error| classify_state(state, error))?;
         Ok(Box::new(LockedDB {
             pins: state.then(Default::default),
@@ -216,7 +257,7 @@ impl Database {
         }))
     }
 
-    fn initialize_member(&self, directory: &Path, small_cache: bool) -> Rerr {
+    fn initialize_member(&self, directory: &Path, state: bool) -> Rerr {
         let staging = tempfile::Builder::new()
             .prefix(".initializing-")
             .tempdir_in(&self.root)
@@ -225,7 +266,7 @@ impl Database {
             Backend::LevelDb => staging.path().to_owned(),
             Backend::Redb => staging.path().join("data.redb"),
         };
-        drop(open_db(&path, self.backend, small_cache, true, self.sync)?);
+        drop(self.open_member_db(&path, state, true)?);
         let marker = staging.path().join(".hacash-backend");
         let mut file = File::create(&marker).map_err(|e| path_error(&marker, e))?;
         writeln!(file, "{}", self.backend)

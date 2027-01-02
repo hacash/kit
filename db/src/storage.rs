@@ -85,6 +85,25 @@ impl StoragePlan {
         }
     }
 
+    /// Use smaller per-file redb caches for a process that also owns an indexer.
+    pub fn open_for_indexer(&self) -> Ret<Box<dyn BootStore>> {
+        #[cfg(feature = "redb")]
+        if let Self::Persistent {
+            data_dir,
+            backend: Backend::Redb,
+            small_machine,
+            sync,
+            receipts,
+        } = self
+        {
+            let store = crate::Database::new(data_dir, Backend::Redb, *small_machine, *sync)?
+                .with_index_cache()
+                .with_receipts(receipts.clone());
+            return Ok(Box::new(store));
+        }
+        self.open()
+    }
+
     pub fn open(&self) -> Ret<Box<dyn BootStore>> {
         match self {
             Self::Memory { receipts } => Ok(Box::new(MemoryStore(MemStorage::with_receipts(

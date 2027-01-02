@@ -99,6 +99,8 @@ impl BootStore for Database {
             receipt_config: None,
             backend: self.backend,
             small_machine: true,
+            #[cfg(feature = "redb")]
+            cache: self.cache,
             sync: false,
             lock: self.lock.clone(),
             operation: Default::default(),

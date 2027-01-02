@@ -53,7 +53,11 @@ impl<C: ChainConfig + 'static> Plan<'_, C> {
             self.storage.validate(true)?;
             let network = self.network.resolve()?;
             check_running(&stop)?;
-            let store = self.storage.open()?;
+            let store = if self.indexer.is_some() {
+                self.storage.open_for_indexer()?
+            } else {
+                self.storage.open()?
+            };
             check_running(&stop)?;
             let chain = recover(store.as_ref(), &stop)?;
             check_running(&stop)?;

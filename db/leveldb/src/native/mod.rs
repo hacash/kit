@@ -11,6 +11,37 @@ use leveldb_sys::*;
 use sys::kv::DBWrite;
 use sys::{Error, Rerr, Ret};
 
+// LevelDB freezes its POSIX limits at the first Env::Default(). A library
+// client opening storage first must also close the startup window.
+#[cfg(target_os = "linux")]
+static ENV_SETUP: std::sync::Once = std::sync::Once::new();
+
+/// Opt in at executable startup, before opening any stores or spawning workers.
+/// All LevelDB databases in the process share the same POSIX environment.
+#[cfg(target_os = "linux")]
+pub fn configure_node_process() {
+    ENV_SETUP.call_once(|| {
+        // Pinned cruzbit-leveldb-sys 1.0.1, statically linked LevelDB 1.23.
+        // Its C API has an LRU option but no POSIX mmap limit. Zero selects
+        // pread for immutable tables. Recheck the C++ ABI on library upgrades.
+        unsafe extern "C" {
+            #[link_name = "_ZN7leveldb18EnvPosixTestHelper20SetReadOnlyMMapLimitEi"]
+            fn set_mmap_limit(limit: std::ffi::c_int);
+        }
+        // SAFETY: The setter writes a global integer before the first options
+        // constructor. Every adapter open passes through ENV_SETUP below.
+        unsafe { set_mmap_limit(0) };
+        #[cfg(target_env = "gnu")]
+        // SAFETY: glibc accepts integer options. Avoid many independent heaps
+        // and return large transient sync buffers to the OS promptly.
+        unsafe {
+            libc::mallopt(libc::M_ARENA_MAX, 2);
+            libc::mallopt(libc::M_MMAP_THRESHOLD, 256 << 10);
+            libc::mallopt(libc::M_TRIM_THRESHOLD, 256 << 10);
+        }
+    });
+}
+
 const SMALL_CACHE_BYTES: usize = 2 * 1024 * 1024;
 const SMALL_WRITE_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 const SMALL_MAX_OPEN_FILES: i32 = 128;
@@ -138,6 +169,8 @@ impl Database {
             .as_bytes();
         let name = CString::new(path_bytes)
             .map_err(|_| read_error(format!("LevelDB path {} contains a NUL", path.display())))?;
+        #[cfg(target_os = "linux")]
+        ENV_SETUP.call_once(|| {});
         // SAFETY: The returned option/cache handles are owned with matching destructors.
         let options = unsafe { Handle::new(leveldb_options_create(), leveldb_options_destroy) }
             .ok_or_else(|| read_error("cannot allocate LevelDB options"))?;

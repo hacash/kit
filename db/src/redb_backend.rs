@@ -35,12 +35,17 @@ impl RedbDB {
     }
 
     fn open_file(path: &Path, small_machine: bool, create: bool, sync: bool) -> Ret<Self> {
-        let mut builder = Database::builder();
-        builder.set_cache_size(if small_machine {
+        let bytes = if small_machine {
             SMALL_MACHINE_CACHE
         } else {
             DEFAULT_CACHE
-        });
+        };
+        Self::open_cached(path, bytes, create, sync)
+    }
+
+    pub(crate) fn open_cached(path: &Path, bytes: usize, create: bool, sync: bool) -> Ret<Self> {
+        let mut builder = Database::builder();
+        builder.set_cache_size(bytes);
         let db = if create {
             builder.create(path)
         } else {

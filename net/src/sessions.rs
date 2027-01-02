@@ -32,6 +32,7 @@ pub(super) async fn run_sessions<C: ChainConfig + 'static, X: WireExtension>(
     let mut tick = runtime.sleep(Duration::ZERO).fuse();
     let stopped = stop.recv().fuse();
     futures::pin_mut!(stopped);
+    let summary = sys::display::ReplaceableLine::default();
     let mut next_summary = Instant::now() + Duration::from_secs(5);
     let mut discovery = Instant::now() - Duration::from_secs(60);
     let max_jobs = (config.backbone_peers + config.offshoot_peers).clamp(4, 64);
@@ -88,7 +89,7 @@ pub(super) async fn run_sessions<C: ChainConfig + 'static, X: WireExtension>(
                 }
                 if !shared.peers.quiet && Instant::now() >= next_summary {
                     let (public, subnet) = shared.peers.connection_counts();
-                    sys::display::line(&format!(
+                    summary.update(format_args!(
                         "[P2P] {public} public, {subnet} subnet, {} total", public + subnet
                     ));
                     next_summary = Instant::now() + Duration::from_secs(60);

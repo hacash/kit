@@ -1,0 +1,10 @@
+[package]
+name = "site-config"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+clap = { version = "4", features = ["derive", "env", "string"] }
+hacash-sys = { path = "../../../base/sys" }
+
+[workspace]
